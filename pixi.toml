@@ -1,0 +1,17 @@
+[workspace]
+name = "deedar"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+# rust-toolchain.toml pins 1.97.1; this pins the same series. cargo,
+# clippy and rustfmt come from the rust package; the compilers are
+# the linker and C toolchain the build scripts call.
+[dependencies]
+rust = "1.97.*"
+c-compiler = "*"
+cxx-compiler = "*"
+
+[tasks]
+test = "cargo test --workspace"
+clippy = "cargo clippy --workspace --all-targets -- -D warnings"
+fmt-check = "cargo fmt --all --check"
