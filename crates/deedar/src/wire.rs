@@ -200,9 +200,9 @@ fn decode_response_capnp(payload: &[u8]) -> Result<Response> {
         .get_root::<deedar_capnp::response_envelope::Reader<'_>>()
         .map_err(capnp_err)?;
     match root.which().map_err(capnp_err)? {
-        deedar_capnp::response_envelope::Deed(d) => Ok(Response::Deed(read_deed(
-            d.map_err(capnp_err)?,
-        )?)),
+        deedar_capnp::response_envelope::Deed(d) => {
+            Ok(Response::Deed(read_deed(d.map_err(capnp_err)?)?))
+        }
         deedar_capnp::response_envelope::Created(cr) => {
             let cr = cr.map_err(capnp_err)?;
             let deed = read_deed(cr.get_deed().map_err(capnp_err)?)?;
@@ -217,9 +217,9 @@ fn decode_response_capnp(payload: &[u8]) -> Result<Response> {
             }
             Ok(Response::Deeds(out))
         }
-        deedar_capnp::response_envelope::Evidence(ev) => Ok(Response::Evidence(read_evidence(
-            ev.map_err(capnp_err)?,
-        )?)),
+        deedar_capnp::response_envelope::Evidence(ev) => {
+            Ok(Response::Evidence(read_evidence(ev.map_err(capnp_err)?)?))
+        }
         deedar_capnp::response_envelope::Ok(()) => Ok(Response::Ok),
         deedar_capnp::response_envelope::Err(e) => Ok(Response::Err(
             e.map_err(capnp_err)?
@@ -230,10 +230,7 @@ fn decode_response_capnp(payload: &[u8]) -> Result<Response> {
     }
 }
 
-fn write_create_params(
-    mut b: deedar_capnp::create_params::Builder<'_>,
-    c: &CreateRequest,
-) {
+fn write_create_params(mut b: deedar_capnp::create_params::Builder<'_>, c: &CreateRequest) {
     b.set_id(c.id.as_ref().map(DeedId::as_str).unwrap_or(""));
     b.set_name(&c.name);
     {
@@ -575,7 +572,11 @@ fn read_body(r: deedar_capnp::body::Reader<'_>) -> Result<Body> {
     match r.which().map_err(capnp_err)? {
         deedar_capnp::body::File(f) => {
             let f = f.map_err(capnp_err)?;
-            let path = f.get_path().map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            let path = f
+                .get_path()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
             let mt = f
                 .get_media_type()
                 .map_err(capnp_err)?
@@ -1696,7 +1697,9 @@ mod tests {
             id: DeedId::parse(&format!("deed-{}-sample", kind.token())).unwrap(),
             kind,
             name: "sample".into(),
-            paths: vec![PathBuf::from("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")],
+            paths: vec![PathBuf::from(
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )],
             sources: vec![
                 Source::deed(DeedId::parse("deed-file-prev").unwrap()),
                 Source::path("/tmp/in"),
@@ -1819,7 +1822,10 @@ mod tests {
             let deed = sample_deed(kind, body.clone());
             let frame = encode_response(&Response::Deed(deed.clone())).unwrap();
             assert_eq!(&frame[..8], MAGIC);
-            assert_eq!(u32::from_le_bytes(frame[8..12].try_into().unwrap()), REV_CAPNP);
+            assert_eq!(
+                u32::from_le_bytes(frame[8..12].try_into().unwrap()),
+                REV_CAPNP
+            );
             match decode_response(&frame).unwrap() {
                 Response::Deed(got) => assert_eq!(got, deed),
                 _ => panic!("expected Response::Deed"),
@@ -1836,11 +1842,17 @@ mod tests {
                 supersedes: Some(DeedId::parse("deed-file-old").unwrap()),
             }));
             let rframe = encode_request(&req).unwrap();
-            assert_eq!(u32::from_le_bytes(rframe[8..12].try_into().unwrap()), REV_CAPNP);
+            assert_eq!(
+                u32::from_le_bytes(rframe[8..12].try_into().unwrap()),
+                REV_CAPNP
+            );
             match decode_request(&rframe).unwrap() {
                 Request::Create(got) => {
                     assert_eq!(got.id, Some(deed.id));
-                    assert_eq!(got.supersedes, Some(DeedId::parse("deed-file-old").unwrap()));
+                    assert_eq!(
+                        got.supersedes,
+                        Some(DeedId::parse("deed-file-old").unwrap())
+                    );
                 }
                 _ => panic!("expected Request::Create"),
             }

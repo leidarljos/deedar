@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 mod attest;
 mod current;
+#[rustfmt::skip]
 #[allow(clippy::all, dead_code, unused_parens, unused_imports)]
 mod deedar_capnp;
 mod digest;
