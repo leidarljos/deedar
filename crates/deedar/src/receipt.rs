@@ -348,6 +348,23 @@ pub fn sign_head(head: &Head) -> Result<SignedHead> {
     sign_head_covering(head, None)
 }
 
+/// Sign a head with a preloaded Ed25519 key, optionally covering a bag's
+/// [`link_commitment`].
+#[must_use]
+pub(crate) fn sign_head_with_key(
+    key: &ed25519_dalek::SigningKey,
+    head: &Head,
+    links: Option<&str>,
+) -> SignedHead {
+    let signature = ed25519_dalek::Signer::sign(key, &head_message(head, links));
+    SignedHead {
+        head: head.clone(),
+        links: links.map(str::to_string),
+        signer: key.verifying_key().to_bytes(),
+        signature: signature.to_bytes(),
+    }
+}
+
 /// Sign a head, optionally covering a bag's [`link_commitment`].
 ///
 /// # Errors
@@ -360,13 +377,7 @@ pub(crate) fn sign_head_covering(head: &Head, links: Option<&str>) -> Result<Sig
                 .into(),
         )
     })?;
-    let signature = ed25519_dalek::Signer::sign(&key, &head_message(head, links));
-    Ok(SignedHead {
-        head: head.clone(),
-        links: links.map(str::to_string),
-        signer: key.verifying_key().to_bytes(),
-        signature: signature.to_bytes(),
-    })
+    Ok(sign_head_with_key(&key, head, links))
 }
 
 /// One head against an earlier one from the same log: the consistency proof
@@ -654,7 +665,7 @@ pub(crate) fn read_regular_opt(path: &Path) -> Result<Option<Vec<u8>>> {
             path.display()
         )));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
     std::io::Read::read_to_end(&mut file, &mut bytes)
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     Ok(Some(bytes))
@@ -672,10 +683,11 @@ pub(crate) fn deed_folders(root: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(root).map_err(|e| Error::Io(e.to_string()))? {
-        let path = entry.map_err(|e| Error::Io(e.to_string()))?.path();
-        let meta = std::fs::symlink_metadata(&path)
+        let entry = entry.map_err(|e| Error::Io(e.to_string()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
             .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        let kind = meta.file_type();
         if kind.is_symlink() {
             return Err(Error::Evidence(format!(
                 "{}: symlink in the deeds directory",
@@ -714,10 +726,12 @@ pub(crate) fn product_files(folder: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(|e| Error::Io(e.to_string()))? {
-        let path = entry.map_err(|e| Error::Io(e.to_string()))?.path();
-        let meta = std::fs::symlink_metadata(&path)
+        let entry = entry.map_err(|e| Error::Io(e.to_string()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
             .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        if !meta.file_type().is_file() {
+        if !kind.is_file() {
             return Err(Error::Evidence(format!(
                 "{}: not a regular file",
                 path.display()
@@ -806,8 +820,9 @@ const LINKS_DOMAIN: &[u8] = b"deedar-links-v2";
 /// that checks, until this digest is checked against the signature. An
 /// unsigned head has no signature, so it does not authenticate these files.
 pub(crate) fn link_commitment(root: &Path) -> Result<String> {
-    let mut transcript = Vec::from(LINKS_DOMAIN);
-    transcript.push(0);
+    let mut hasher = Sha256::new();
+    hasher.update(LINKS_DOMAIN);
+    hasher.update([0u8]);
     for folder in deed_folders(root)? {
         let name = folder
             .file_name()
@@ -818,21 +833,40 @@ pub(crate) fn link_commitment(root: &Path) -> Result<String> {
                     folder.display()
                 ))
             })?;
-        transcript.extend_from_slice(format!("{}\n", name.len()).as_bytes());
-        transcript.extend_from_slice(name.as_bytes());
+        feed_decimal_ln(&mut hasher, name.len());
+        hasher.update(name.as_bytes());
         for kind in ["sources", "supersedes", "successor"] {
-            transcript.extend_from_slice(kind.as_bytes());
-            transcript.push(b'\n');
+            hasher.update(kind.as_bytes());
+            hasher.update(b"\n");
             match read_regular_opt(&folder.join(kind))? {
-                None => transcript.extend_from_slice(b"-\n"),
+                None => hasher.update(b"-\n"),
                 Some(bytes) => {
-                    transcript.extend_from_slice(format!("{}\n", bytes.len()).as_bytes());
-                    transcript.extend_from_slice(&bytes);
+                    feed_decimal_ln(&mut hasher, bytes.len());
+                    hasher.update(&bytes);
                 }
             }
         }
     }
-    Ok(log::hex(&Sha256::digest(&transcript)))
+    Ok(log::hex(&hasher.finalize()))
+}
+
+#[inline]
+fn feed_decimal_ln(hasher: &mut Sha256, mut n: usize) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    pos -= 1;
+    buf[pos] = b'\n';
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    hasher.update(&buf[pos..]);
 }
 
 /// Whether `signed` covers the link sidecars actually in `root`.

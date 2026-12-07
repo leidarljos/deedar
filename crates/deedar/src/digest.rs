@@ -25,56 +25,48 @@ pub fn resolve(store: &FsStore, raw: &str) -> Result<DeedId> {
     if !is_sha256_addr(raw) {
         return Err(Error::InvalidId(raw.into()));
     }
-    if let Some(id) = logged_deed(store, raw) {
-        return Ok(id);
+    let idx = store.cached_digest_index()?;
+    if let Some(ids) = idx.by_digest.get(raw) {
+        for id in ids.iter().rev() {
+            if let Ok(deed) = store.get(id) {
+                if deed_digest(&deed) == raw {
+                    return Ok(id.clone());
+                }
+            }
+        }
+        // A cached deed changed in place without updating directory metadata;
+        // drop the cache and fall back to a full shelf scan.
+        store.invalidate_digest_cache();
+        return listed(store, raw);
     }
-    // The log missed. The shelf still has product paths and unlogged deeds.
-    // A log that cannot be read takes the same path: the shelf is the answer
-    // a store with no log already gave.
-    listed(store, raw)
-}
-
-/// The live deed whose log line is `raw`.
-///
-/// `list` walks accessions in order and keeps the last digest match. A
-/// tombstone, or a frame that no longer hashes to the line, is left for
-/// `listed`.
-///
-/// The log is read as text. Only a line whose second field is `raw` is parsed.
-/// `Entry::line` writes `id`, digest, time, tab-separated, and a miss still
-/// walks the shelf, so building an entry for every line would sit on top of
-/// that walk.
-fn logged_deed(store: &FsStore, raw: &str) -> Option<DeedId> {
-    let text = std::fs::read_to_string(store.dir().join("log")).ok()?;
-    let mut hits = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
+    if let Some(ids) = idx.by_product.get(raw) {
+        let mut verified = Vec::with_capacity(ids.len());
+        let mut stale = false;
+        for id in ids {
+            match store.get(id) {
+                Ok(deed) if deed.paths.iter().any(|p| p.to_str() == Some(raw)) => {
+                    verified.push(id.clone());
+                }
+                _ => {
+                    stale = true;
+                    break;
+                }
+            }
         }
-        let (_, rest) = line.split_once('\t')?;
-        let (digest, _) = rest.split_once('\t')?;
-        if digest != raw {
-            continue;
+        if !stale {
+            return match verified.as_slice() {
+                [id] => Ok(id.clone()),
+                [] => Err(Error::NotFound(raw.into())),
+                _ => Err(Error::InvalidId(format!(
+                    "{raw} names {} deeds",
+                    verified.len()
+                ))),
+            };
         }
-        let entry = crate::log::Entry::parse(line).ok()?;
-        if let Ok(id) = DeedId::parse(&entry.id) {
-            hits.push(id);
-        }
+        store.invalidate_digest_cache();
+        return listed(store, raw);
     }
-    hits.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    hits.dedup();
-    let mut found = None;
-    for id in hits {
-        // `get` refuses a tombstone. One frame is hashed so a stale line
-        // cannot answer for bytes it no longer describes.
-        let Ok(deed) = store.get(&id) else {
-            continue;
-        };
-        if deed_digest(&deed) == raw {
-            found = Some(id);
-        }
-    }
-    found
+    Err(Error::NotFound(raw.into()))
 }
 
 /// Every listed deed, which is the walk a `sha256:` used before the log.
