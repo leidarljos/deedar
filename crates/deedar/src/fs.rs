@@ -1124,9 +1124,30 @@ impl FsStore {
 }
 
 pub(crate) fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = dest.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| Error::Io(e.to_string()))?;
-    fs::rename(&tmp, dest).map_err(|e| Error::Io(e.to_string()))?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = dest
+        .file_name()
+        .map(|file| file.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("deedar"));
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    let tmp = dest.with_file_name(name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e.to_string()));
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e.to_string()));
+    }
     Ok(())
 }
 
@@ -1321,12 +1342,18 @@ pub fn is_write_once_addr(path: impl AsRef<Path>) -> bool {
 /// An advisory exclusive lock on `file`, released when the handle closes.
 fn lock_exclusive(file: &fs::File) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-    // SAFETY: flock on a descriptor the caller owns for the write that follows.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(Error::Io(std::io::Error::last_os_error().to_string()));
+    loop {
+        // SAFETY: flock on a descriptor the caller owns for the write that follows.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(Error::Io(err.to_string()));
     }
-    Ok(())
 }
 
 /// Whether `dir` is absent or holds no entries.

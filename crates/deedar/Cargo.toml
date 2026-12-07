@@ -16,6 +16,7 @@ bin-dir = "deedar-v{ version }-{ target }/deedar{ binary-ext }"
 pkg-fmt = "tgz"
 
 [dependencies]
+capnp.workspace = true
 libc = "0.2"
 deed.workspace = true
 ed25519-dalek = "2"

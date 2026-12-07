@@ -171,6 +171,41 @@ struct CreateParams {
   supersedes @7 :Text; # empty means none
 }
 
+struct LeaveParams {
+  id @0 :Text;
+  dest @1 :Text;
+}
+
+struct CreatedResult {
+  deed @0 :Deed;
+  evidence @1 :Evidence;
+}
+
+struct RequestEnvelope {
+  union {
+    create @0 :CreateParams;
+    get @1 :Text;
+    list @2 :Void;
+    trail @3 :Text;
+    delete @4 :Text;
+    evidence @5 :Text;
+    leave @6 :LeaveParams;
+    timestamp @7 :Text;
+    current @8 :Text;
+  }
+}
+
+struct ResponseEnvelope {
+  union {
+    deed @0 :Deed;
+    created @1 :CreatedResult;
+    deeds @2 :List(Deed);
+    evidence @3 :Evidence;
+    ok @4 :Void;
+    err @5 :Text;
+  }
+}
+
 interface Deedar {
   create @0 (params :CreateParams) -> (deed :Deed, evidence :Evidence);
   get @1 (id :Text) -> (deed :Deed);
