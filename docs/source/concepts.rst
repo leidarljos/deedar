@@ -75,9 +75,9 @@ others.
 Where next
 ==========
 
--  :doc:`Installation <install>` builds the binary.
--  :doc:`Tutorial <getting-started>` freezes one file and checks the bag.
--  :doc:`How-to guides <howto>` sign, import, audit, and serve.
--  :doc:`Explanation <explanation>` is the log and the signature.
--  :doc:`Reference <reference>` is the verbs and the on-disk files.
--  :doc:`API reference <api>` is generated from the crates.
+- :doc:`Installation <install>` builds the binary.
+- :doc:`Tutorial <getting-started>` freezes one file and checks the bag.
+- :doc:`How-to guides <howto>` sign, import, audit, and serve.
+- :doc:`Explanation <explanation>` is the log and the signature.
+- :doc:`Reference <reference>` is the verbs and the on-disk files.
+- :doc:`API reference <api>` is generated from the crates.

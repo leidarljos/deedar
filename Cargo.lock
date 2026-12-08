@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "deedar"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "capnp",
  "criterion",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "deedar-cli"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "deedar",
  "deedar-deed",
@@ -400,14 +400,14 @@ dependencies = [
 
 [[package]]
 name = "deedar-deed"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "deedar-mcp"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "deedar",

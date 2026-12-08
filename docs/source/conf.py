@@ -15,8 +15,8 @@ author = "deedar developers"
 # |version| is major.minor. |release| is the full crate version.
 # cog writes both from [workspace.package] in the workspace Cargo.toml.
 # [[[cog import versions; cog.outl(f'release = "{versions.version()}"'); cog.outl(f'version = "{versions.minor()}"') ]]]
-release = "0.7.1"
-version = "0.7"
+release = "0.8.0"
+version = "0.8"
 # [[[end]]]
 
 extensions = [
@@ -129,8 +129,6 @@ html_theme_options = {
     "accent_color": "gold",
     "color_mode": "auto",
     "dark_code": True,
-    "open_in_chatgpt": False,
-    "open_in_claude": False,
     "github_url": "https://github.com/leidarljos/deedar",
     "nav_links": [
         {"title": "Install", "url": "install"},

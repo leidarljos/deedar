@@ -16,8 +16,7 @@ old one still resolves and ``current`` says where it went.
 Why a log
 =========
 
-.. image:: _static/handover.svg
-   :width: 100.0%
+|image1|
 
 Every deed carries a keyed hash under the store's writer key, and a
 signature when the host has a signing key. Either says a deed is the one
@@ -99,3 +98,6 @@ on a node; a pack cites it in a claim; this store answers ``get``, ``trail``,
 ``evidence`` and ``current`` for it. None of the three opens another's format.
 The seat composes them by passing accessions on pipes, and a handover
 carries the deeds beside the tracker slice and the claims that cite them.
+
+.. |image1| image:: _static/handover.svg
+   :width: 100.0%

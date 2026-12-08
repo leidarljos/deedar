@@ -128,8 +128,8 @@ On the next handover ``deedar check /tmp/bag2 --since head.txt`` also shows the 
 Where next
 ==========
 
--  :doc:`How-to <howto>`: sign a satchel, take a handover in, audit a store, backfill a log, demand attestation.
--  :doc:`Concepts <concepts>`: the bytes, the deed, the log, the bag, and the citation.
--  :doc:`Explanation <explanation>`: what a signature covers, and what the log adds.
--  :doc:`Reference <reference>`: kinds, verbs, the log, the store layout.
--  :doc:`API reference <api>`: the ``deed`` and ``deedar`` crates, generated from rustdoc.
+- :doc:`How-to <howto>`: sign a satchel, take a handover in, audit a store, backfill a log, demand attestation.
+- :doc:`Concepts <concepts>`: the bytes, the deed, the log, the bag, and the citation.
+- :doc:`Explanation <explanation>`: what a signature covers, and what the log adds.
+- :doc:`Reference <reference>`: kinds, verbs, the log, the store layout.
+- :doc:`API reference <api>`: the ``deed`` and ``deedar`` crates, generated from rustdoc.
