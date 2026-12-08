@@ -4,6 +4,13 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.8.0 (2026-12-08)
+
+### Features
+
+- Migrate the wire protocol to Cap'n Proto, add a dense RFC 9162 log tree with cached digest indexing and streaming receipts, and add C2SP witness checkpoints, SLSA/DSSE v1 attestations, and transitive lineage queries.
+
+
 ## 0.7.1 (2026-11-18)
 
 ### Fixes

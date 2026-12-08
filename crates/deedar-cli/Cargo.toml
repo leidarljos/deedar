@@ -25,6 +25,7 @@ path = "src/main.rs"
 [dependencies]
 deed.workspace = true
 deedar.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 deedar.workspace = true

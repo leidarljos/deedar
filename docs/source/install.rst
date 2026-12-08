@@ -42,16 +42,14 @@ replace ``X.Y.Z`` below with a version that page lists.
 
 ``sha256sum -c`` prints the archive name and ``OK``. The archive unpacks to a
 directory of the same name as the archive, holding ``deedar``,
-``deedar-mcp``, the README, the changelog, and the license. ``deedar
---version`` prints ``deedar`` and the version you chose.
+``deedar-mcp``, the README, the changelog, and the license. ``deedar --version`` prints ``deedar`` and the version you chose.
 
 macOS
 =====
 
 The same release publishes ``aarch64-apple-darwin`` and
 ``x86_64-apple-darwin`` archives, again with ``.sha256`` sidecars. Set
-``TARGET`` to one of them and run the commands above, with ``shasum -a 256
--c`` in place of ``sha256sum -c``. The crates.io and checkout commands below
+``TARGET`` to one of them and run the commands above, with ``shasum -a 256 -c`` in place of ``sha256sum -c``. The crates.io and checkout commands below
 are the ones to run when an archive is the wrong target.
 
 Windows
@@ -112,9 +110,9 @@ text, which can differ from this tree's, including the ``list`` flags.
 .. code:: console
 
    $ deedar --version
-   deedar 0.7.1
+   deedar 0.8.0
    $ deedar --help
-   usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|migrate|host|url
+   usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|checkpoint|cosign|verify-checkpoint|check-equivocation|attest|verify-dsse|lineage|migrate|host|url
    deedar --help            this page
    deedar help              this page
    deedar VERB --help       the page for one verb, with its flags
@@ -124,6 +122,10 @@ text, which can differ from this tree's, including the ``list`` flags.
    log takes head, list, audit, backfill, prove ID, or bridge SIZE
    import takes a satchel directory, and --allow-unsigned-head for a missing or unlisted signature
    check takes a satchel directory, --since KEPT_HEAD, --bridge FILE and --keep FILE; vouch takes sign FILE or check FILE
+   checkpoint emits a C2SP tlog-checkpoint signed note; cosign appends a C2SP witness cosignature@v1
+   verify-checkpoint checks log + k-of-n witness signatures; check-equivocation compares two checkpoints for split-view
+   attest emits a DSSE v1 / in-toto Statement v1 / SLSA Provenance v1 bundle; verify-dsse checks k-of-n signatures
+   lineage walks transitive sources and supersedes provenance (--verify, --dot, --json)
    leave takes an id and a destination directory
    timestamp writes a .tsr when DEEDAR_TSA answers, and names the .tsq when that variable is unset
    host says whether the store's layout lists the host signing key, and exits 1 when it does not

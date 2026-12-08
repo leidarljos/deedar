@@ -189,6 +189,9 @@ impl FsStore {
         for (path, bytes) in &plan.files {
             atomic_write(path, bytes)?;
         }
+        if !plan.files.is_empty() {
+            self.bump_epoch();
+        }
         // The log goes last, as it does for a create: an entry never names a
         // deed this store failed to write.
         for (deed, unix_time) in &plan.log {

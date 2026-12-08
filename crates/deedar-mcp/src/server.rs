@@ -522,19 +522,13 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<CheckArgs>,
     ) -> Result<Json<HandoverRow>, McpError> {
-        let mut bridged_from = None;
+        let mut bridge_opt = None;
         if let Some(path) = &args.since {
             let text = std::fs::read_to_string(path)
                 .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
             let bridge = deedar::Bridge::parse(&text)
                 .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-            // A bag whose deeds check out against a head nobody has seen
-            // before is a bag from a log that may have been rewritten, so this
-            // failing is a refusal and not a note.
-            bridge
-                .check()
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            bridged_from = Some(bridge.from.size);
+            bridge_opt = Some(bridge);
         }
         // The reader's signer list, from their own store's layout. A surface
         // that checked against no list would report the weaker of the two
@@ -546,6 +540,21 @@ impl DeedarServer {
             .unwrap_or_default();
         let done = deedar::check_handover(&PathBuf::from(&args.dir), &accept)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let mut bridged_from = None;
+        if let Some(bridge) = &bridge_opt {
+            // A bag whose deeds check out against a head different from the
+            // bridge's target (or carrying no head at all) is a refusal, not
+            // an accepted handover.
+            let now = done.head.as_ref().ok_or_else(|| {
+                McpError::internal_error(
+                    "no deeds travelled with this satchel, so there is no head to compare",
+                    None,
+                )
+            })?;
+            deedar::check_since(&bridge.from, Some(bridge), now)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            bridged_from = Some(bridge.from.size);
+        }
         Ok(Json(HandoverRow {
             proven: done.proven,
             head: done.head.map(|head| HeadRow {
@@ -776,5 +785,69 @@ mod tests {
         assert!(behind.0.missing.is_empty(), "{:?}", behind.0);
         assert_eq!(behind.0.unlogged.len(), 1, "{:?}", behind.0);
         assert!(behind.0.backfill_settles_it, "{:?}", behind.0);
+    }
+
+    /// Passing a valid bridge that terminates at a different head than the
+    /// handover bag must be refused.
+    #[tokio::test]
+    async fn deedar_check_refuses_bridge_to_different_head() {
+        let url_a = store();
+        quote(&url_a, "deed-quote-alpha", "alpha");
+        quote(&url_a, "deed-quote-beta", "beta");
+
+        let bag_dir = std::env::temp_dir().join(format!(
+            "deedar-mcp-bag-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&bag_dir).unwrap();
+
+        let client_a = Client::open(&url_a).unwrap();
+        let id_alpha = DeedId::parse("deed-quote-alpha").unwrap();
+        client_a.export_into(&id_alpha, &bag_dir).unwrap();
+
+        // Build a valid bridge from an unrelated store whose head differs.
+        let url_b = store();
+        quote(&url_b, "deed-quote-other1", "other one");
+        quote(&url_b, "deed-quote-other2", "other two");
+        let client_b = Client::open(&url_b).unwrap();
+        let unrelated_bridge = client_b.bridge(1).unwrap();
+        let bridge_path = bag_dir.join("unrelated.bridge");
+        std::fs::write(&bridge_path, unrelated_bridge.render()).unwrap();
+
+        let server = DeedarServer::at(&url_a);
+        let err = match server
+            .deedar_check(Parameters(CheckArgs {
+                dir: bag_dir.display().to_string(),
+                since: Some(bridge_path.display().to_string()),
+            }))
+            .await
+        {
+            Ok(_) => panic!("unrelated bridge must fail deedar_check"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("bridge ends at"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // A valid bridge to this store's actual head succeeds.
+        let good_bridge = client_a.bridge(1).unwrap();
+        let good_path = bag_dir.join("good.bridge");
+        std::fs::write(&good_path, good_bridge.render()).unwrap();
+        let ok = server
+            .deedar_check(Parameters(CheckArgs {
+                dir: bag_dir.display().to_string(),
+                since: Some(good_path.display().to_string()),
+            }))
+            .await
+            .expect("matching bridge should succeed");
+        assert_eq!(ok.0.bridged_from, Some(1));
+
+        let _ = std::fs::remove_dir_all(&bag_dir);
     }
 }

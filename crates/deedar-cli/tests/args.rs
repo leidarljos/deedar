@@ -49,7 +49,7 @@ fn line(text: &str, expected: &str) {
 }
 
 const USAGE: &str = "\
-usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|migrate|host|url
+usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|checkpoint|cosign|verify-checkpoint|check-equivocation|attest|verify-dsse|lineage|migrate|host|url
 deedar --help            this page
 deedar help              this page
 deedar VERB --help       the page for one verb, with its flags
@@ -59,6 +59,10 @@ list takes --kind KIND, --agent ID and --text WORDS
 log takes head, list, audit, backfill, prove ID, or bridge SIZE
 import takes a satchel directory, and --allow-unsigned-head for a missing or unlisted signature
 check takes a satchel directory, --since KEPT_HEAD, --bridge FILE and --keep FILE; vouch takes sign FILE or check FILE
+checkpoint emits a C2SP tlog-checkpoint signed note; cosign appends a C2SP witness cosignature@v1
+verify-checkpoint checks log + k-of-n witness signatures; check-equivocation compares two checkpoints for split-view
+attest emits a DSSE v1 / in-toto Statement v1 / SLSA Provenance v1 bundle; verify-dsse checks k-of-n signatures
+lineage walks transitive sources and supersedes provenance (--verify, --dot, --json)
 leave takes an id and a destination directory
 timestamp writes a .tsr when DEEDAR_TSA answers, and names the .tsq when that variable is unset
 host says whether the store's layout lists the host signing key, and exits 1 when it does not
@@ -267,7 +271,7 @@ fn help_and_version_print_the_same_pages() {
     assert_eq!(ok(home, &["--version"]), version);
 }
 
-const VERBS: [&str; 16] = [
+const VERBS: [&str; 23] = [
     "create",
     "get",
     "list",
@@ -282,6 +286,13 @@ const VERBS: [&str; 16] = [
     "import",
     "check",
     "vouch",
+    "checkpoint",
+    "cosign",
+    "verify-checkpoint",
+    "check-equivocation",
+    "attest",
+    "verify-dsse",
+    "lineage",
     "migrate",
     "host",
 ];

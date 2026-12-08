@@ -329,16 +329,16 @@ seat store is the default while the variable is unset.
 Each line is one tool the server registers. ``reads`` leaves every deed as it
 was. ``writes`` also writes a directory the caller names.
 
--  ``deedar_check`` reads. Check deeds somebody else handed over: that each one's bytes match the digest its log entry recorded, and that its path reaches the head the bag names.
--  ``deedar_current`` reads. The deed that supersedes this one, or this one when nothing does. A fork or a cycle is every current deed in accession order, with a note of which, and the call succeeds.
--  ``deedar_evidence`` reads. Whether the store still holds evidence for a deed, and what it says: who produced it and when.
--  ``deedar_export`` writes. Write deeds into a directory with the proof they were logged here first, which is what a handover carries.
--  ``deedar_get`` reads. One deed by accession, or by a ``sha256:`` of the deed or of one of its product paths.
--  ``deedar_list`` reads. Deeds the store serves, in accession order. kind and agent match exactly; text is a case-insensitive substring of the name or of a body's excerpt, title, subject, step text or url. Omit every argument for the whole shelf.
--  ``deedar_log_audit`` reads. Whether the store answers for what it logged, and logged what it serves.
--  ``deedar_log_bridge`` reads. The record joining a head a reader already holds to this log's own, so they can tell a log that grew from one that was rewritten.
--  ``deedar_log_head`` reads. The append-only log's head: how many deeds it covers and the Merkle root over them.
--  ``deedar_trail`` reads. The deed and every input it was made from: its sources that are deeds, and theirs, walked back to the leaves.
+- ``deedar_check`` reads. Check deeds somebody else handed over: that each one's bytes match the digest its log entry recorded, and that its path reaches the head the bag names.
+- ``deedar_current`` reads. The deed that supersedes this one, or this one when nothing does. A fork or a cycle is every current deed in accession order, with a note of which, and the call succeeds.
+- ``deedar_evidence`` reads. Whether the store still holds evidence for a deed, and what it says: who produced it and when.
+- ``deedar_export`` writes. Write deeds into a directory with the proof they were logged here first, which is what a handover carries.
+- ``deedar_get`` reads. One deed by accession, or by a ``sha256:`` of the deed or of one of its product paths.
+- ``deedar_list`` reads. Deeds the store serves, in accession order. kind and agent match exactly; text is a case-insensitive substring of the name or of a body's excerpt, title, subject, step text or url. Omit every argument for the whole shelf.
+- ``deedar_log_audit`` reads. Whether the store answers for what it logged, and logged what it serves.
+- ``deedar_log_bridge`` reads. The record joining a head a reader already holds to this log's own, so they can tell a log that grew from one that was rewritten.
+- ``deedar_log_head`` reads. The append-only log's head: how many deeds it covers and the Merkle root over them.
+- ``deedar_trail`` reads. The deed and every input it was made from: its sources that are deeds, and theirs, walked back to the leaves.
 
 Two prompts, ``check_a_handover`` and ``stand_behind_a_deed``, sequence a
 handover check and standing behind one deed.
