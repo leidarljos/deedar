@@ -4,6 +4,13 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.8.1 (2026-12-08)
+
+### Fixes
+
+- Depend on the published `rfc9162` `0.8.1` crate from crates.io instead of a git tag so `deedar` publishes cleanly to crates.io.
+
+
 ## 0.8.0 (2026-12-08)
 
 ### Features
