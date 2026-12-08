@@ -94,6 +94,24 @@ fn dispatch(args: Vec<String>) -> Result<Report, String> {
                     code: Some(EXIT_USAGE),
                 });
             }
+            // Store-free cryptographic verification / cosigning verbs work even
+            // when no store exists yet.
+            if matches!(
+                verb,
+                "cosign" | "verify-checkpoint" | "check-equivocation" | "verify-dsse"
+            ) {
+                let url = take_url(&args).ok().map(|(u, _)| u);
+                let (text, code) = match verb {
+                    "cosign" => succeeded(cmd_cosign(&split.rest[1..]))?,
+                    "verify-checkpoint" => {
+                        succeeded(cmd_verify_checkpoint(url.as_deref(), &split.rest[1..]))?
+                    }
+                    "check-equivocation" => cmd_check_equivocation(&split.rest[1..])?,
+                    "verify-dsse" => succeeded(cmd_verify_dsse(url.as_deref(), &split.rest[1..]))?,
+                    _ => unreachable!(),
+                };
+                return Ok(Report { text, code });
+            }
         }
     }
     let (url, rest) = take_url(&args)?;
@@ -278,6 +296,442 @@ fn cmd_vouch(url: &str, args: &[String]) -> Result<(String, Option<u8>), String>
         )),
         None => Err("vouch takes sign FILE or check FILE".into()),
     }
+}
+
+/// Emit a C2SP `tlog-checkpoint` signed note over the current Merkle log head.
+fn cmd_checkpoint(client: &Client, args: &[String]) -> Result<String, String> {
+    let mut origin = "deedar.local/log".to_string();
+    let mut signer = "deedar.local".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--origin" => {
+                i += 1;
+                origin = args
+                    .get(i)
+                    .ok_or("checkpoint: --origin needs a value")?
+                    .clone();
+            }
+            "--signer" => {
+                i += 1;
+                signer = args
+                    .get(i)
+                    .ok_or("checkpoint: --signer needs a value")?
+                    .clone();
+            }
+            other => return Err(format!("checkpoint: unknown argument {other:?}")),
+        }
+        i += 1;
+    }
+    let cp = client
+        .signed_checkpoint(&origin, &signer)
+        .map_err(|e| show_store_err(&e))?;
+    Ok(cp.render())
+}
+
+/// Append a C2SP `tlog-cosignature@v1` witness signature to a checkpoint file.
+fn cmd_cosign(args: &[String]) -> Result<String, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut unix_time: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                name = Some(args.get(i).ok_or("cosign: --name needs a value")?.clone());
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or("cosign: --key-file needs a path")?,
+                ));
+            }
+            "--time" => {
+                i += 1;
+                let raw = args.get(i).ok_or("cosign: --time needs a unix timestamp")?;
+                unix_time = Some(
+                    raw.parse()
+                        .map_err(|_| format!("cosign: bad time {raw:?}"))?,
+                );
+            }
+            flag if flag.starts_with("--") => return Err(format!("cosign: unknown flag {flag}")),
+            path if file.is_none() => file = Some(PathBuf::from(path)),
+            other => return Err(format!("cosign: unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("cosign needs a checkpoint FILE")?;
+    let name = name.ok_or("cosign needs --name WITNESS")?;
+    let key = match key_file {
+        Some(path) => deedar::load_seed_file(&path).map_err(|e| e.to_string())?,
+        None => deedar::load_host_signing_key()
+            .map_err(|e| show_store_err(&e))?
+            .ok_or("cosign needs --key-file PATH or DEEDAR_HOST_SIGNING_KEY")?,
+    };
+    let ts = unix_time.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let cp = deedar::Checkpoint::parse(&text).map_err(|e| e.to_string())?;
+    let cosigned = deedar::cosign_checkpoint(&cp, &name, &key, ts).map_err(|e| e.to_string())?;
+    Ok(cosigned.render())
+}
+
+fn parse_named_key(raw: &str, flag: &str) -> Result<(String, [u8; 32]), String> {
+    let (name, hex) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("{flag} expects NAME:HEX"))?;
+    let key = deedar::parse_ed25519_pubkey_hex(hex)
+        .ok_or_else(|| format!("{flag}: invalid 64-hex Ed25519 key for {name}"))?;
+    Ok((name.to_string(), key))
+}
+
+/// Verify a C2SP checkpoint against trusted log keys and k-of-n witnesses.
+fn cmd_verify_checkpoint(url: Option<&str>, args: &[String]) -> Result<String, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut log_keys: Vec<(String, [u8; 32])> = Vec::new();
+    let mut witness_keys: Vec<(String, [u8; 32])> = Vec::new();
+    let mut quorum: usize = 0;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("verify-checkpoint: --key needs NAME:HEX")?;
+                log_keys.push(parse_named_key(raw, "--key")?);
+            }
+            "--witness" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("verify-checkpoint: --witness needs NAME:HEX")?;
+                witness_keys.push(parse_named_key(raw, "--witness")?);
+            }
+            "--quorum" => {
+                i += 1;
+                let raw = args.get(i).ok_or("verify-checkpoint: --quorum needs N")?;
+                quorum = raw
+                    .parse()
+                    .map_err(|_| format!("verify-checkpoint: bad quorum {raw:?}"))?;
+            }
+            "--json" => json = true,
+            flag if flag.starts_with("--") => {
+                return Err(format!("verify-checkpoint: unknown flag {flag}"))
+            }
+            path if file.is_none() => file = Some(PathBuf::from(path)),
+            other => return Err(format!("verify-checkpoint: unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("verify-checkpoint needs a checkpoint FILE")?;
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let cp = deedar::Checkpoint::parse(&text).map_err(|e| e.to_string())?;
+    if log_keys.is_empty() {
+        if let Some(u) = url {
+            if let Ok(dir) = deedar::store_dir(u) {
+                if let Ok(policy) = deedar::Policy::read(&dir) {
+                    for k in policy.signers {
+                        for sig in &cp.signatures {
+                            if !sig.is_cosignature_v1() {
+                                log_keys.push((sig.name.clone(), k));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let verified = deedar::verify_checkpoint(&cp, &log_keys, &witness_keys, quorum)
+        .map_err(|e| e.to_string())?;
+    if json {
+        return serde_json::to_string_pretty(&verified)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| e.to_string());
+    }
+    Ok(format!(
+        "ok origin={} size={} root={} log_signers={} witnesses={}\n",
+        verified.origin,
+        verified.size,
+        verified.root_hex,
+        verified.verified_log_signers.len(),
+        verified.verified_witnesses.len()
+    ))
+}
+
+/// Compare two C2SP checkpoints for split-view or rewrite equivocation.
+fn cmd_check_equivocation(args: &[String]) -> Result<(String, Option<u8>), String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut bridge_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bridge" => {
+                i += 1;
+                bridge_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("check-equivocation: --bridge needs a file")?,
+                ));
+            }
+            "--json" => json = true,
+            flag if flag.starts_with("--") => {
+                return Err(format!("check-equivocation: unknown flag {flag}"))
+            }
+            path => files.push(PathBuf::from(path)),
+        }
+        i += 1;
+    }
+    if files.len() != 2 {
+        return Err("check-equivocation needs FILE_A FILE_B [--bridge FILE]".into());
+    }
+    let text_a =
+        std::fs::read_to_string(&files[0]).map_err(|e| format!("{}: {e}", files[0].display()))?;
+    let text_b =
+        std::fs::read_to_string(&files[1]).map_err(|e| format!("{}: {e}", files[1].display()))?;
+    let cp_a = deedar::Checkpoint::parse(&text_a).map_err(|e| e.to_string())?;
+    let cp_b = deedar::Checkpoint::parse(&text_b).map_err(|e| e.to_string())?;
+    let bridge = match bridge_path {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(deedar::Bridge::parse(&text).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    let verdict = deedar::detect_equivocation(&cp_a, &cp_b, bridge.as_ref());
+    let code = match &verdict {
+        deedar::EquivocationVerdict::Consistent { .. } => None,
+        _ => Some(EXIT_FAILED),
+    };
+    let out = if json {
+        serde_json::to_string_pretty(&verdict)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| e.to_string())?
+    } else {
+        match &verdict {
+            deedar::EquivocationVerdict::Consistent {
+                origin,
+                from_size,
+                to_size,
+            } => format!("consistent origin={origin} from={from_size} to={to_size}\n"),
+            deedar::EquivocationVerdict::DifferentOrigin { origin_a, origin_b } => {
+                format!("different-origin a={origin_a} b={origin_b}\n")
+            }
+            deedar::EquivocationVerdict::NeedsConsistencyProof {
+                origin,
+                from_size,
+                to_size,
+            } => format!(
+                "needs-consistency-proof origin={origin} from={from_size} to={to_size}\n"
+            ),
+            deedar::EquivocationVerdict::Equivocation {
+                origin,
+                reason,
+                size_a,
+                root_a,
+                size_b,
+                root_b,
+            } => format!(
+                "EQUIVOCATION origin={origin} reason={reason} a={size_a}:{root_a} b={size_b}:{root_b}\n"
+            ),
+        }
+    };
+    Ok((out, code))
+}
+
+/// Emit or cosign a DSSE v1 envelope wrapping an in-toto Statement v1 / SLSA Provenance v1.
+fn cmd_attest(client: &mut Client, url: &str, args: &[String]) -> Result<String, String> {
+    let mut id_raw: Option<String> = None;
+    let mut builder = "https://leidarljos.github.io/deedar/builder/v1".to_string();
+    let mut out_path: Option<PathBuf> = None;
+    let mut cosign_file: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--builder" => {
+                i += 1;
+                builder = args.get(i).ok_or("attest: --builder needs a URI")?.clone();
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or("attest: --out needs a path")?,
+                ));
+            }
+            "--cosign" => {
+                i += 1;
+                cosign_file = Some(PathBuf::from(
+                    args.get(i).ok_or("attest: --cosign needs a DSSE file")?,
+                ));
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or("attest: --key-file needs a path")?,
+                ));
+            }
+            flag if flag.starts_with("--") => return Err(format!("attest: unknown flag {flag}")),
+            raw if id_raw.is_none() => id_raw = Some(raw.to_string()),
+            other => return Err(format!("attest: unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+
+    let env = if let Some(path) = cosign_file {
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut env: deedar::DsseEnvelope =
+            serde_json::from_str(&text).map_err(|e| format!("attest: invalid DSSE JSON: {e}"))?;
+        let key = match key_file {
+            Some(kf) => deedar::load_seed_file(&kf).map_err(|e| e.to_string())?,
+            None => deedar::load_host_signing_key()
+                .map_err(|e| show_store_err(&e))?
+                .ok_or("attest --cosign needs --key-file PATH or DEEDAR_HOST_SIGNING_KEY")?,
+        };
+        deedar::cosign_dsse(&mut env, &key).map_err(|e| e.to_string())?;
+        env
+    } else {
+        let raw = id_raw.ok_or("attest needs a deed ID or --cosign FILE")?;
+        let id = resolve_id(client, url, &raw)?;
+        client
+            .attest_slsa(&id, &builder)
+            .map_err(|e| show_store_err(&e))?
+    };
+
+    let rendered = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?
+    );
+    if let Some(dest) = out_path {
+        std::fs::write(&dest, &rendered).map_err(|e| format!("{}: {e}", dest.display()))?;
+        return Ok(format!("{}\n", dest.display()));
+    }
+    Ok(rendered)
+}
+
+/// Verify a DSSE v1 envelope against k-of-n distinct trusted Ed25519 keys.
+fn cmd_verify_dsse(url: Option<&str>, args: &[String]) -> Result<String, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut keys: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    let mut threshold: usize = 1;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                i += 1;
+                let raw = args.get(i).ok_or("verify-dsse: --key needs HEX")?;
+                let k = deedar::parse_ed25519_pubkey_hex(raw)
+                    .ok_or_else(|| format!("verify-dsse: invalid Ed25519 key {raw:?}"))?;
+                keys.insert(k);
+            }
+            "--threshold" => {
+                i += 1;
+                let raw = args.get(i).ok_or("verify-dsse: --threshold needs N")?;
+                threshold = raw
+                    .parse()
+                    .map_err(|_| format!("verify-dsse: bad threshold {raw:?}"))?;
+            }
+            "--json" => json = true,
+            flag if flag.starts_with("--") => {
+                return Err(format!("verify-dsse: unknown flag {flag}"))
+            }
+            path if file.is_none() => file = Some(PathBuf::from(path)),
+            other => return Err(format!("verify-dsse: unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("verify-dsse needs a DSSE FILE")?;
+    if keys.is_empty() {
+        if let Some(u) = url {
+            if let Ok(dir) = deedar::store_dir(u) {
+                if let Ok(policy) = deedar::Policy::read(&dir) {
+                    keys.extend(policy.signers);
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let env: deedar::DsseEnvelope =
+        serde_json::from_str(&text).map_err(|e| format!("verify-dsse: invalid DSSE JSON: {e}"))?;
+    let verified =
+        deedar::verify_dsse_threshold(&env, &keys, threshold).map_err(|e| e.to_string())?;
+    if json {
+        let signers: Vec<String> = verified
+            .verified_signers
+            .iter()
+            .map(|k| deedar::log::hex(k))
+            .collect();
+        let payload_json: serde_json::Value = serde_json::from_slice(&verified.payload)
+            .unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&verified.payload).into_owned())
+            });
+        let doc = serde_json::json!({
+            "ok": true,
+            "payloadType": verified.payload_type,
+            "verifiedSigners": signers,
+            "threshold": threshold,
+            "totalSignatures": verified.total_signatures,
+            "payload": payload_json,
+        });
+        return serde_json::to_string_pretty(&doc)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| e.to_string());
+    }
+    Ok(format!(
+        "ok payloadType={} verified={}/{} threshold={}\n",
+        verified.payload_type,
+        verified.verified_signers.len(),
+        verified.total_signatures,
+        threshold
+    ))
+}
+
+/// Walk transitive provenance (`sources` and `supersedes`) from a deed.
+fn cmd_lineage(
+    client: &mut Client,
+    url: &str,
+    args: &[String],
+) -> Result<(String, Option<u8>), String> {
+    let mut id_raw: Option<String> = None;
+    let mut verify = false;
+    let mut dot = false;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--verify" => verify = true,
+            "--dot" => dot = true,
+            "--json" => json = true,
+            flag if flag.starts_with("--") => return Err(format!("lineage: unknown flag {flag}")),
+            raw if id_raw.is_none() => id_raw = Some(raw.to_string()),
+            other => return Err(format!("lineage: unexpected argument {other:?}")),
+        }
+    }
+    let raw = id_raw.ok_or("lineage needs a deed ID")?;
+    let id = resolve_id(client, url, &raw)?;
+    let graph = client
+        .build_lineage(&id, verify)
+        .map_err(|e| e.to_string())?;
+    let code = (verify && !graph.all_verified).then_some(EXIT_FAILED);
+    let out = if json {
+        serde_json::to_string_pretty(&graph)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| e.to_string())?
+    } else if dot {
+        graph.render_dot()
+    } else {
+        graph.render_text()
+    };
+    Ok((out, code))
 }
 
 /// Check deeds somebody else handed over, with no store: every receipt against
@@ -687,6 +1141,13 @@ fn finish(args: Vec<String>) -> Result<(String, Option<u8>), String> {
         }
         Some("check") => cmd_check(&url, &rest[1..]),
         Some("vouch") => cmd_vouch(&url, &rest[1..]),
+        Some("checkpoint") => succeeded(cmd_checkpoint(&client, &rest[1..])),
+        Some("cosign") => succeeded(cmd_cosign(&rest[1..])),
+        Some("verify-checkpoint") => succeeded(cmd_verify_checkpoint(Some(&url), &rest[1..])),
+        Some("check-equivocation") => cmd_check_equivocation(&rest[1..]),
+        Some("attest") => succeeded(cmd_attest(&mut client, &url, &rest[1..])),
+        Some("verify-dsse") => succeeded(cmd_verify_dsse(Some(&url), &rest[1..])),
+        Some("lineage") => cmd_lineage(&mut client, &url, &rest[1..]),
         Some("migrate") => {
             client.migrate().map_err(|e| e.to_string())?;
             succeeded(Ok("layout=1\n".into()))
@@ -701,7 +1162,7 @@ fn finish(args: Vec<String>) -> Result<(String, Option<u8>), String> {
 }
 
 fn usage() -> String {
-    "usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|migrate|host|url\n\
+    "usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|checkpoint|cosign|verify-checkpoint|check-equivocation|attest|verify-dsse|lineage|migrate|host|url\n\
      deedar --help            this page\n\
      deedar help              this page\n\
      deedar VERB --help       the page for one verb, with its flags\n\
@@ -711,6 +1172,10 @@ fn usage() -> String {
      log takes head, list, audit, backfill, prove ID, or bridge SIZE\n\
      import takes a satchel directory, and --allow-unsigned-head for a missing or unlisted signature\n\
      check takes a satchel directory, --since KEPT_HEAD, --bridge FILE and --keep FILE; vouch takes sign FILE or check FILE\n\
+     checkpoint emits a C2SP tlog-checkpoint signed note; cosign appends a C2SP witness cosignature@v1\n\
+     verify-checkpoint checks log + k-of-n witness signatures; check-equivocation compares two checkpoints for split-view\n\
+     attest emits a DSSE v1 / in-toto Statement v1 / SLSA Provenance v1 bundle; verify-dsse checks k-of-n signatures\n\
+     lineage walks transitive sources and supersedes provenance (--verify, --dot, --json)\n\
      leave takes an id and a destination directory\n\
      timestamp writes a .tsr when DEEDAR_TSA answers, and names the .tsq when that variable is unset\n\
      host says whether the store's layout lists the host signing key, and exits 1 when it does not\n\
@@ -738,6 +1203,13 @@ fn is_verb(name: &str) -> bool {
             | "import"
             | "check"
             | "vouch"
+            | "checkpoint"
+            | "cosign"
+            | "verify-checkpoint"
+            | "check-equivocation"
+            | "attest"
+            | "verify-dsse"
+            | "lineage"
             | "migrate"
             | "host"
             | "url"
@@ -865,6 +1337,37 @@ fn verb_help(verb: &str) -> Option<&'static str> {
              check verifies that signature against the signers the layout lists\n\
              a signer the layout does not list warns and exits 2\n"
         }
+        "checkpoint" => {
+            "deedar checkpoint [--origin NAME] [--signer NAME]\n\
+             emits a C2SP tlog-checkpoint signed note over the current Merkle log head\n"
+        }
+        "cosign" => {
+            "deedar cosign FILE --name WITNESS --key-file PATH [--time UNIX]\n\
+             appends a C2SP tlog-cosignature@v1 witness signature to a checkpoint note\n"
+        }
+        "verify-checkpoint" => {
+            "deedar verify-checkpoint FILE [--key NAME:HEX]... [--witness NAME:HEX]... [--quorum N]\n\
+             verifies log and k-of-n distinct witness signatures on a C2SP checkpoint\n"
+        }
+        "check-equivocation" => {
+            "deedar check-equivocation FILE_A FILE_B [--bridge FILE] [--json]\n\
+             compares two C2SP checkpoints for split-view or rewrite equivocation\n\
+             exits 1 when equivocation is detected\n"
+        }
+        "attest" => {
+            "deedar attest ID [--builder URI] [--out FILE]\n\
+             deedar attest --cosign FILE [--key-file PATH]\n\
+             emits or cosigns a DSSE v1 envelope wrapping in-toto Statement v1 / SLSA Provenance v1\n"
+        }
+        "verify-dsse" => {
+            "deedar verify-dsse FILE [--key HEX]... [--threshold N] [--json]\n\
+             verifies a DSSE v1 envelope against k-of-n distinct trusted Ed25519 keys\n"
+        }
+        "lineage" => {
+            "deedar lineage ID [--verify] [--dot] [--json]\n\
+             walks transitive Source::Deed and supersedes provenance from ID\n\
+             --verify cryptographically checks evidence on every reachable ancestor and exits 1 on failure\n"
+        }
         "migrate" => {
             "deedar migrate\n\
              moves the store to the current layout and prints `layout=1`\n"
@@ -917,12 +1420,18 @@ fn kind_error(raw: &str) -> String {
     format!("invalid kind: {raw}; kinds: {kinds}; `deedar create --help`")
 }
 
-/// `--help`, `-h`, `--version`, `-V`, and the import switch
-/// `--allow-unsigned-head`. None of these takes the next argument.
+/// `--help`, `-h`, `--version`, `-V`, and boolean switches that take no value.
 fn is_switch(arg: &str) -> bool {
     matches!(
         arg,
-        "--help" | "-h" | "--version" | "-V" | "--allow-unsigned-head"
+        "--help"
+            | "-h"
+            | "--version"
+            | "-V"
+            | "--allow-unsigned-head"
+            | "--verify"
+            | "--dot"
+            | "--json"
     )
 }
 
@@ -1060,7 +1569,18 @@ fn no_store_yet(url: &str, rest: &[String]) -> Option<PathBuf> {
     let verb = rest.first().map(String::as_str)?;
     let makes_it = matches!(verb, "create" | "import")
         || (verb == "host" && rest.get(1).map(String::as_str) == Some("accept"));
-    if makes_it || matches!(verb, "check" | "vouch" | "url") {
+    if makes_it
+        || matches!(
+            verb,
+            "check"
+                | "vouch"
+                | "url"
+                | "cosign"
+                | "verify-checkpoint"
+                | "check-equivocation"
+                | "verify-dsse"
+        )
+    {
         return None;
     }
     let dir = deedar::store_dir(url).ok()?;

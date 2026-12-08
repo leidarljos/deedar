@@ -14,20 +14,161 @@ use crate::CreateRequest;
 type HmacSha256 = Hmac<Sha256>;
 
 /// One reading of the log, held for a handover of many deeds; see
-/// [`FsStore::exporter`]. Every receipt is a lookup in a tree built once.
+/// [`FsStore::exporter`]. Every receipt is an O(log N) lookup in a cached
+/// RFC 9162 Merkle tree built once.
 pub struct Exporter<'a> {
     store: &'a FsStore,
     tree: std::sync::Arc<LogTree>,
+    signing_key: Option<ed25519_dalek::SigningKey>,
 }
 
-/// The log as a tree: entries, leaf hashes, the head, and each accession's
-/// index. The bag's signed head is written per export, because it also covers
-/// the link sidecars in that directory.
+/// The log as a tree: entries, precomputed complete-power-of-two Merkle tree
+/// levels (RFC 9162, doi:10.17487/RFC9162), the head, and each accession's
+/// index. Any aligned subtree hash is an O(1) array lookup, so inclusion and
+/// consistency proofs take O(log N) work instead of O(N).
 pub struct LogTree {
     entries: Vec<crate::log::Entry>,
-    leaves: Vec<[u8; 32]>,
+    /// `levels[0]` are leaf hashes; `levels[h][i]` is the interior hash of
+    /// leaves `[i * 2^h .. (i + 1) * 2^h)`.
+    levels: Vec<Vec<[u8; 32]>>,
     head: crate::log::Head,
     position: std::collections::HashMap<String, usize>,
+}
+
+#[inline]
+fn largest_pow2_lt(n: usize) -> usize {
+    debug_assert!(n > 1);
+    1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
+}
+
+impl LogTree {
+    pub(crate) fn from_entries(entries: Vec<crate::log::Entry>) -> Self {
+        let leaves: Vec<[u8; 32]> = entries
+            .iter()
+            .map(|e| crate::log::leaf_hash(&e.material()))
+            .collect();
+        let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
+        if !leaves.is_empty() {
+            levels.push(leaves);
+            loop {
+                let prev = levels.last().expect("non-empty levels");
+                if prev.len() < 2 {
+                    break;
+                }
+                let pairs = prev.len() / 2;
+                let mut next = Vec::with_capacity(pairs);
+                for i in 0..pairs {
+                    next.push(crate::log::node_hash(&prev[2 * i], &prev[2 * i + 1]));
+                }
+                levels.push(next);
+            }
+        }
+        let size = entries.len();
+        let mut position = std::collections::HashMap::with_capacity(size);
+        for (at, e) in entries.iter().enumerate() {
+            position.insert(e.id.clone(), at);
+        }
+        let mut tree = Self {
+            entries,
+            levels,
+            head: crate::log::Head {
+                size,
+                root: String::new(),
+            },
+            position,
+        };
+        let root_hash = tree.subtree_hash(0, size);
+        tree.head.root = crate::log::hex(&root_hash);
+        tree
+    }
+
+    /// RFC 9162 MTH over `leaves[start..start + len]` where `start` is aligned
+    /// to power-of-two subtree splits (always true for `root`, `inclusion_proof`,
+    /// and `consistency_proof`).
+    pub(crate) fn subtree_hash(&self, start: usize, len: usize) -> [u8; 32] {
+        if len == 0 {
+            return crate::log::root(&[]);
+        }
+        if len == 1 {
+            return self.levels[0][start];
+        }
+        if len.is_power_of_two() && (start & (len - 1)) == 0 {
+            let h = len.trailing_zeros() as usize;
+            return self.levels[h][start >> h];
+        }
+        let k = largest_pow2_lt(len);
+        let left = self.subtree_hash(start, k);
+        let right = self.subtree_hash(start + k, len - k);
+        crate::log::node_hash(&left, &right)
+    }
+
+    /// RFC 9162 Section 2.1.3 inclusion proof in O(log N) hashes.
+    pub(crate) fn inclusion_proof(&self, index: usize) -> Option<Vec<[u8; 32]>> {
+        let n = self.entries.len();
+        if index >= n {
+            return None;
+        }
+        let mut path = Vec::with_capacity(usize::BITS as usize);
+        self.inclusion_rec(index, 0, n, &mut path);
+        Some(path)
+    }
+
+    fn inclusion_rec(&self, index: usize, start: usize, len: usize, out: &mut Vec<[u8; 32]>) {
+        if len <= 1 {
+            return;
+        }
+        let k = largest_pow2_lt(len);
+        if index < k {
+            self.inclusion_rec(index, start, k, out);
+            out.push(self.subtree_hash(start + k, len - k));
+        } else {
+            self.inclusion_rec(index - k, start + k, len - k, out);
+            out.push(self.subtree_hash(start, k));
+        }
+    }
+
+    /// RFC 9162 Section 2.1.4 consistency proof in O(log N) hashes.
+    pub(crate) fn consistency_proof(&self, old: usize) -> Option<Vec<[u8; 32]>> {
+        let n = self.entries.len();
+        if old == 0 || old > n {
+            return None;
+        }
+        let mut path = Vec::with_capacity(usize::BITS as usize);
+        self.consistency_rec(old, 0, n, true, &mut path);
+        Some(path)
+    }
+
+    fn consistency_rec(
+        &self,
+        m: usize,
+        start: usize,
+        n: usize,
+        start_from_old: bool,
+        out: &mut Vec<[u8; 32]>,
+    ) {
+        if m == n {
+            if !start_from_old {
+                out.push(self.subtree_hash(start, n));
+            }
+            return;
+        }
+        let k = largest_pow2_lt(n);
+        if m <= k {
+            self.consistency_rec(m, start, k, start_from_old, out);
+            out.push(self.subtree_hash(start + k, n - k));
+        } else {
+            self.consistency_rec(m - k, start + k, n - k, false, out);
+            out.push(self.subtree_hash(start, k));
+        }
+    }
+
+    /// Prefix head over the first `size` leaves in O(popcount(size)) hashes.
+    pub(crate) fn prefix_head(&self, size: usize) -> crate::log::Head {
+        crate::log::Head {
+            size,
+            root: crate::log::hex(&self.subtree_hash(0, size)),
+        }
+    }
 }
 
 impl Exporter<'_> {
@@ -48,7 +189,8 @@ impl Exporter<'_> {
             .position
             .get(id.as_str())
             .ok_or_else(|| Error::NotFound(id.to_string()))?;
-        let path = crate::log::inclusion_proof(&tree.leaves, index)
+        let path = tree
+            .inclusion_proof(index)
             .ok_or_else(|| Error::Io("log: no path for an entry that is in it".into()))?;
         let entry = &tree.entries[index];
         Ok(crate::receipt::Receipt {
@@ -76,16 +218,16 @@ impl Exporter<'_> {
 
         let receipt = self.receipt(id)?;
         let path = out.join("proof.txt");
-        atomic_write(&path, receipt.render().as_bytes())?;
+        atomic_write_bag(&path, receipt.render().as_bytes())?;
         written.push(path);
 
         // The signature covers this directory's link sidecars, so it is
         // rewritten after every deed: the set it names is the set on disk.
-        if crate::host::load_signing_key()?.is_some() {
+        if let Some(key) = &self.signing_key {
             let links = crate::receipt::link_commitment(into)?;
-            let signed = crate::receipt::sign_head_covering(&self.tree.head, Some(&links))?;
+            let signed = crate::receipt::sign_head_with_key(key, &self.tree.head, Some(&links));
             let path = crate::receipt::head_beside(into);
-            atomic_write(&path, signed.render().as_bytes())?;
+            atomic_write_bag(&path, signed.render().as_bytes())?;
             written.push(path);
         }
         Ok(written)
@@ -139,12 +281,49 @@ pub struct Missing {
     pub why: String,
 }
 
-/// The log file's size and modification time: what says whether a tree built
-/// over it is still the tree.
-type LogStamp = (u64, Option<std::time::SystemTime>);
+/// File metadata stamp used to detect external changes without reading bytes.
+#[cfg(unix)]
+type FileStamp = (u64, u64, i64, i64, i64, i64);
+
+#[cfg(not(unix))]
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+#[cfg(unix)]
+fn path_stamp(path: &Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .map(|m| {
+            (
+                m.len(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0))
+}
+
+#[cfg(not(unix))]
+fn path_stamp(path: &Path) -> FileStamp {
+    fs::metadata(path)
+        .map(|m| (m.len(), m.modified().ok()))
+        .unwrap_or((0, None))
+}
 
 /// One reading of the log, and the stamp of the file it was read from.
-type TreeCache = std::sync::Mutex<Option<(LogStamp, std::sync::Arc<LogTree>)>>;
+type TreeCache = std::sync::Mutex<Option<(u64, FileStamp, std::sync::Arc<LogTree>)>>;
+
+/// Cached reverse index from content digests and write-once product paths to
+/// live deed accessions, built once per `(epoch, deeds_dir_stamp, log_stamp)`.
+pub(crate) struct DigestIndex {
+    pub(crate) by_digest: std::collections::HashMap<String, Vec<DeedId>>,
+    pub(crate) by_product: std::collections::HashMap<String, Vec<DeedId>>,
+}
+
+type DigestCache =
+    std::sync::Mutex<Option<(u64, FileStamp, FileStamp, std::sync::Arc<DigestIndex>)>>;
 
 /// Directory of deeds, write-once bytes, and tombstones.
 pub struct FsStore {
@@ -157,9 +336,15 @@ pub struct FsStore {
     signing_key: Option<ed25519_dalek::SigningKey>,
     /// What the layout says this store accepts.
     policy: crate::attest::Policy,
-    /// The log as a tree, kept between exports while the log file stands
-    /// still. See [`FsStore::export_into`].
+    /// Monotonic local write epoch so same-tick mutations immediately
+    /// invalidate in-process caches.
+    epoch: std::sync::atomic::AtomicU64,
+    /// The log as a tree, kept between reads/exports while the log file stands
+    /// still.
     tree: TreeCache,
+    /// Reverse digest/product index kept between `resolve` lookups while the
+    /// shelf and log stand still.
+    digest_cache: DigestCache,
 }
 
 impl FsStore {
@@ -185,8 +370,60 @@ impl FsStore {
             host_key: crate::host::load(dir)?,
             signing_key,
             policy: crate::attest::Policy::read(dir)?,
+            epoch: std::sync::atomic::AtomicU64::new(0),
             tree: std::sync::Mutex::new(None),
+            digest_cache: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn invalidate_digest_cache(&self) {
+        *self.digest_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn cached_digest_index(&self) -> Result<std::sync::Arc<DigestIndex>> {
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        let deeds_stamp = path_stamp(&self.dir.join("deeds"));
+        let log_stamp = self.log_stamp();
+        {
+            let held = self.digest_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((e, ds, ls, idx)) = held.as_ref() {
+                if *e == epoch && *ds == deeds_stamp && *ls == log_stamp {
+                    return Ok(std::sync::Arc::clone(idx));
+                }
+            }
+        }
+        let (served, _) = self.read_deeds()?;
+        let mut by_digest: std::collections::HashMap<String, Vec<DeedId>> =
+            std::collections::HashMap::with_capacity(served.len());
+        let mut by_product: std::collections::HashMap<String, Vec<DeedId>> =
+            std::collections::HashMap::new();
+        for deed in served {
+            let digest = crate::digest::deed_digest(&deed);
+            by_digest.entry(digest).or_default().push(deed.id.clone());
+            for path in &deed.paths {
+                if let Some(s) = path.to_str() {
+                    if s.starts_with("sha256:") {
+                        let list = by_product.entry(s.to_string()).or_default();
+                        if list.last() != Some(&deed.id) {
+                            list.push(deed.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let idx = std::sync::Arc::new(DigestIndex {
+            by_digest,
+            by_product,
+        });
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch {
+            let mut held = self.digest_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *held = Some((epoch, deeds_stamp, log_stamp, std::sync::Arc::clone(&idx)));
+        }
+        Ok(idx)
     }
 
     #[cfg(test)]
@@ -407,6 +644,7 @@ impl FsStore {
         lock_exclusive(&file)?;
         std::io::Write::write_all(&mut file, entry.line().as_bytes())
             .map_err(|e| Error::Io(e.to_string()))?;
+        self.bump_epoch();
         Ok(())
     }
 
@@ -465,8 +703,7 @@ impl FsStore {
     ///
     /// Fails when the log cannot be read.
     pub fn log_head(&self) -> Result<crate::log::Head> {
-        let leaves = self.log_leaves()?;
-        Ok(crate::log::Head::over(&leaves))
+        Ok(self.cached_tree()?.head.clone())
     }
 
     /// The proof that `id` is in the tree the current head names, and where.
@@ -488,27 +725,22 @@ impl FsStore {
     ///
     /// Fails when the deed is absent or the log holds no entry for it.
     pub fn receipt(&self, id: &DeedId) -> Result<crate::receipt::Receipt> {
-        let wanted = id.to_string();
-        let entries = self.log_entries()?;
-        let index = entries
-            .iter()
-            .position(|e| e.id == wanted)
-            .ok_or(Error::NotFound(wanted))?;
-        let leaves: Vec<[u8; 32]> = entries
-            .iter()
-            .map(|e| crate::log::leaf_hash(&e.material()))
-            .collect();
-        let path = crate::log::inclusion_proof(&leaves, index)
+        let tree = self.cached_tree()?;
+        let index = *tree
+            .position
+            .get(id.as_str())
+            .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        let path = tree
+            .inclusion_proof(index)
             .ok_or_else(|| Error::Io("log: no path for an entry that is in it".into()))?;
-        let head = crate::log::Head::over(&leaves);
-        let entry = &entries[index];
+        let entry = &tree.entries[index];
         Ok(crate::receipt::Receipt {
             id: entry.id.clone(),
             digest: entry.digest.clone(),
             unix_time: entry.unix_time,
             index,
-            size: head.size,
-            root: head.root,
+            size: tree.head.size,
+            root: tree.head.root.clone(),
             path,
         })
     }
@@ -521,7 +753,7 @@ impl FsStore {
     pub fn signed_head(&self) -> Result<Option<crate::receipt::SignedHead>> {
         let head = self.log_head()?;
         match crate::host::load_signing_key()? {
-            Some(_) => crate::receipt::sign_head(&head).map(Some),
+            Some(key) => Ok(Some(crate::receipt::sign_head_with_key(&key, &head, None))),
             None => Ok(None),
         }
     }
@@ -533,16 +765,16 @@ impl FsStore {
     /// Fails when the earlier size is zero, or larger than this log, or names
     /// a root this log never had at that size.
     pub fn bridge(&self, from: usize) -> Result<crate::receipt::Bridge> {
-        let leaves = self.log_leaves()?;
-        let path = crate::log::consistency_proof(&leaves, from).ok_or_else(|| {
+        let tree = self.cached_tree()?;
+        let path = tree.consistency_proof(from).ok_or_else(|| {
             Error::Evidence(format!(
                 "a log of {} entries cannot bridge from {from}",
-                leaves.len()
+                tree.entries.len()
             ))
         })?;
         Ok(crate::receipt::Bridge {
-            from: crate::log::Head::over(&leaves[..from]),
-            to: crate::log::Head::over(&leaves),
+            from: tree.prefix_head(from),
+            to: tree.head.clone(),
             path,
         })
     }
@@ -620,62 +852,49 @@ impl FsStore {
     /// Fails when the deed is absent, the log has no entry for it, or `into`
     /// cannot be written.
     pub fn export_into(&self, id: &DeedId, into: &Path) -> Result<Vec<PathBuf>> {
-        // The tree is kept while the log file's size and mtime stand still, so
-        // a loop through this costs one reading too.
+        self.exporter()?.export(id, into)
+    }
+
+    /// Return the cached Merkle tree when the log file has not changed, else
+    /// parse and build it once.
+    fn cached_tree(&self) -> Result<std::sync::Arc<LogTree>> {
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
         let stamp = self.log_stamp();
         {
             let held = self.tree.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((seen, tree)) = held.as_ref() {
-                if *seen == stamp {
-                    return Exporter {
-                        store: self,
-                        tree: std::sync::Arc::clone(tree),
-                    }
-                    .export(id, into);
+            if let Some((e, seen, tree)) = held.as_ref() {
+                if *e == epoch && *seen == stamp {
+                    return Ok(std::sync::Arc::clone(tree));
                 }
             }
         }
-        let exporter = self.exporter()?;
-        let mut held = self.tree.lock().unwrap_or_else(|e| e.into_inner());
-        *held = Some((stamp, std::sync::Arc::clone(&exporter.tree)));
-        drop(held);
-        exporter.export(id, into)
+        let tree = std::sync::Arc::new(LogTree::from_entries(self.log_entries()?));
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch {
+            let mut held = self.tree.lock().unwrap_or_else(|e| e.into_inner());
+            *held = Some((epoch, stamp, std::sync::Arc::clone(&tree)));
+        }
+        Ok(tree)
     }
 
-    /// The log file's size and modification time, which is what says whether a
-    /// tree built over it is still the tree.
-    fn log_stamp(&self) -> LogStamp {
-        fs::metadata(self.log_path())
-            .map(|m| (m.len(), m.modified().ok()))
-            .unwrap_or((0, None))
+    /// The log file's metadata stamp: what says whether a tree built over it
+    /// is still current.
+    fn log_stamp(&self) -> FileStamp {
+        path_stamp(&self.log_path())
     }
 
     /// The log read and hashed once, for a handover of many deeds; every
-    /// receipt is then a lookup.
+    /// receipt is then an O(log N) lookup.
     ///
     /// # Errors
     ///
     /// Fails when the log cannot be read.
     pub fn exporter(&self) -> Result<Exporter<'_>> {
-        let entries = self.log_entries()?;
-        let leaves: Vec<[u8; 32]> = entries
-            .iter()
-            .map(|e| crate::log::leaf_hash(&e.material()))
-            .collect();
-        let head = crate::log::Head::over(&leaves);
-        let position: std::collections::HashMap<String, usize> = entries
-            .iter()
-            .enumerate()
-            .map(|(at, e)| (e.id.clone(), at))
-            .collect();
+        let tree = self.cached_tree()?;
+        let signing_key = crate::host::load_signing_key()?;
         Ok(Exporter {
             store: self,
-            tree: std::sync::Arc::new(LogTree {
-                entries,
-                leaves,
-                head,
-                position,
-            }),
+            tree,
+            signing_key,
         })
     }
 
@@ -691,19 +910,19 @@ impl FsStore {
         let mut written = Vec::new();
         let bytes = crate::wire::deed_bytes(deed);
         let path = out.join("deed.bin");
-        atomic_write(&path, &bytes)?;
+        atomic_write_bag(&path, &bytes)?;
         written.push(path);
 
         if let Ok(raw) = fs::read(self.evidence_path(id)) {
             let path = out.join("evidence.bin");
-            atomic_write(&path, &raw)?;
+            atomic_write_bag(&path, &raw)?;
             written.push(path);
         }
         // The host sidecar travels when there is one: it is the signature a
         // receiver checks the bytes against.
         if let Ok(raw) = fs::read(crate::host::sidecar(&self.dir, id)) {
             let path = out.join("host");
-            atomic_write(&path, &raw)?;
+            atomic_write_bag(&path, &raw)?;
             written.push(path);
         }
         for path in &deed.paths {
@@ -743,7 +962,7 @@ impl FsStore {
                 None => self.deed_digest_in_store(&link.id)?,
             };
             let path = out.join("supersedes");
-            atomic_write(&path, format!("{}\n{digest}\n", link.id).as_bytes())?;
+            atomic_write_bag(&path, format!("{}\n{digest}\n", link.id).as_bytes())?;
             written.push(path);
         }
         // Only a successor `current` would step to: one tombstoned here
@@ -751,35 +970,29 @@ impl FsStore {
         if let Some(next) = self.next_tip(id)? {
             let digest = self.deed_digest_in_store(&next)?;
             let path = out.join("successor");
-            atomic_write(&path, format!("{next}\n{digest}\n").as_bytes())?;
+            atomic_write_bag(&path, format!("{next}\n{digest}\n").as_bytes())?;
             written.push(path);
         }
-        let trail = self.trail(id)?;
-        let mut source_digests = BTreeMap::new();
-        for source in trail.into_iter().skip(1) {
-            source_digests.insert(source.id.to_string(), crate::digest::deed_digest(&source));
-        }
-        if !source_digests.is_empty() {
-            let mut sidecar = String::new();
-            for (source, digest) in source_digests {
-                sidecar.push_str(&source);
-                sidecar.push('\t');
-                sidecar.push_str(&digest);
-                sidecar.push('\n');
+        if !deed.sources.is_empty() {
+            let trail = walk_trail(deed, |next| self.get(next))?;
+            let mut source_digests = BTreeMap::new();
+            for source in trail.into_iter().skip(1) {
+                source_digests.insert(source.id.to_string(), crate::digest::deed_digest(&source));
             }
-            let path = out.join("sources");
-            atomic_write(&path, sidecar.as_bytes())?;
-            written.push(path);
+            if !source_digests.is_empty() {
+                let mut sidecar = String::new();
+                for (source, digest) in source_digests {
+                    sidecar.push_str(&source);
+                    sidecar.push('\t');
+                    sidecar.push_str(&digest);
+                    sidecar.push('\n');
+                }
+                let path = out.join("sources");
+                atomic_write_bag(&path, sidecar.as_bytes())?;
+                written.push(path);
+            }
         }
         Ok((out, written))
-    }
-
-    fn log_leaves(&self) -> Result<Vec<[u8; 32]>> {
-        Ok(self
-            .log_entries()?
-            .iter()
-            .map(|e| crate::log::leaf_hash(&e.material()))
-            .collect())
     }
 
     fn log_path(&self) -> PathBuf {
@@ -816,27 +1029,51 @@ impl FsStore {
     /// `unreadable`. A name that is not an accession was never served, and
     /// this walk still skips it.
     fn read_deeds(&self) -> Result<(Vec<Deed>, Vec<Missing>)> {
-        let mut served = Vec::new();
-        let mut unreadable = Vec::new();
+        let mut tombs = std::collections::HashSet::new();
+        let mut caps: Vec<(DeedId, PathBuf)> = Vec::new();
         let entries = fs::read_dir(self.dir.join("deeds")).map_err(|e| Error::Io(e.to_string()))?;
         for entry in entries {
             let entry = entry.map_err(|e| Error::Io(e.to_string()))?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("cap") {
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("tomb") => {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        tombs.insert(stem.to_string());
+                    }
+                }
+                Some("cap") => {
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    if let Ok(id) = DeedId::parse(stem) {
+                        caps.push((id, path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut served = Vec::with_capacity(caps.len());
+        let mut unreadable = Vec::new();
+        for (id, path) in caps {
+            if tombs.contains(id.as_str()) {
                 continue;
             }
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if let Ok(id) = DeedId::parse(stem) {
-                if self.tomb_path(&id).exists() {
-                    continue;
-                }
-                match self.get(&id) {
-                    Ok(deed) => served.push(deed),
-                    Err(e) => unreadable.push(Missing {
-                        id: id.to_string(),
-                        why: e.to_string(),
-                    }),
-                }
+            let decoded = fs::read(&path)
+                .map_err(|_| Error::NotFound(id.to_string()))
+                .and_then(|bytes| match wire::decode_response(&bytes)? {
+                    Response::Deed(d) => {
+                        if d.id != id {
+                            Err(Error::Decode(format!("accession {id} holds {}", d.id)))
+                        } else {
+                            Ok(d)
+                        }
+                    }
+                    _ => Err(Error::Decode("expected deed frame".into())),
+                });
+            match decoded {
+                Ok(deed) => served.push(deed),
+                Err(e) => unreadable.push(Missing {
+                    id: id.to_string(),
+                    why: e.to_string(),
+                }),
             }
         }
         served.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
@@ -852,6 +1089,7 @@ impl FsStore {
             return Err(Error::NotFound(id.to_string()));
         }
         atomic_write(&self.tomb_path(id), b"tomb")?;
+        self.bump_epoch();
         Ok(())
     }
 
@@ -1124,9 +1362,42 @@ impl FsStore {
 }
 
 pub(crate) fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = dest.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| Error::Io(e.to_string()))?;
-    fs::rename(&tmp, dest).map_err(|e| Error::Io(e.to_string()))?;
+    atomic_write_impl(dest, bytes, true)
+}
+
+/// Atomic write for replaceable handover bag files without per-file fsync
+/// overhead, matching `copy_hashed` + `fs::rename` used for bag `bytes/`.
+pub(crate) fn atomic_write_bag(dest: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_impl(dest, bytes, false)
+}
+
+fn atomic_write_impl(dest: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = dest
+        .file_name()
+        .map(|file| file.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("deedar"));
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    let tmp = dest.with_file_name(name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        if sync {
+            f.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e.to_string()));
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e.to_string()));
+    }
     Ok(())
 }
 
@@ -1321,12 +1592,18 @@ pub fn is_write_once_addr(path: impl AsRef<Path>) -> bool {
 /// An advisory exclusive lock on `file`, released when the handle closes.
 fn lock_exclusive(file: &fs::File) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-    // SAFETY: flock on a descriptor the caller owns for the write that follows.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(Error::Io(std::io::Error::last_os_error().to_string()));
+    loop {
+        // SAFETY: flock on a descriptor the caller owns for the write that follows.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(Error::Io(err.to_string()));
     }
-    Ok(())
 }
 
 /// Whether `dir` is absent or holds no entries.
@@ -1460,5 +1737,50 @@ mod tests {
         let first = worker.join().expect("writer thread");
         let first = first.expect("first open");
         assert_eq!(first.as_slice(), on_disk.as_slice());
+    }
+
+    #[test]
+    fn cached_merkle_tree_matches_reference_root_inclusion_and_consistency() {
+        for n in 0usize..=33 {
+            let entries: Vec<crate::log::Entry> = (0..n)
+                .map(|i| crate::log::Entry {
+                    id: format!("deed-quote-m{i:03}"),
+                    digest: format!("sha256:{:064x}", i + 1),
+                    unix_time: 1_700_000_000 + i as u64,
+                })
+                .collect();
+            let leaves: Vec<[u8; 32]> = entries
+                .iter()
+                .map(|e| crate::log::leaf_hash(&e.material()))
+                .collect();
+            let tree = super::LogTree::from_entries(entries);
+            assert_eq!(
+                tree.head.root,
+                crate::log::hex(&crate::log::root(&leaves)),
+                "root mismatch at n={n}"
+            );
+            for index in 0..n {
+                assert_eq!(
+                    tree.inclusion_proof(index),
+                    crate::log::inclusion_proof(&leaves, index),
+                    "inclusion mismatch at n={n}, index={index}"
+                );
+            }
+            assert_eq!(tree.inclusion_proof(n), None);
+            for old in 1..=n {
+                assert_eq!(
+                    tree.consistency_proof(old),
+                    crate::log::consistency_proof(&leaves, old),
+                    "consistency mismatch at n={n}, old={old}"
+                );
+                assert_eq!(
+                    tree.prefix_head(old).root,
+                    crate::log::hex(&crate::log::root(&leaves[..old])),
+                    "prefix_head mismatch at n={n}, old={old}"
+                );
+            }
+            assert_eq!(tree.consistency_proof(0), None);
+            assert_eq!(tree.consistency_proof(n + 1), None);
+        }
     }
 }

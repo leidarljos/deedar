@@ -4,3 +4,4 @@
 .deeder/
 .venv-docs/
 docs/build/
+.pixi/

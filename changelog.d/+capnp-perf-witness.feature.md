@@ -1,0 +1,1 @@
+Migrate the wire protocol to Cap'n Proto, add a dense RFC 9162 log tree with cached digest indexing and streaming receipts, and add C2SP witness checkpoints, SLSA/DSSE v1 attestations, and transitive lineage queries.

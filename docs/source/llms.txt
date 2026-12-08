@@ -1,0 +1,19 @@
+# deedar
+
+> Immutable content-addressed deed store backed by an append-only Merkle log.
+
+Repository: https://github.com/leidarljos/deedar
+Documentation: https://leidarljos.github.io/deedar/
+
+## Documentation
+
+- [Install](https://leidarljos.github.io/deedar/install.html)
+- [Tutorial](https://leidarljos.github.io/deedar/getting-started.html)
+- [How-to](https://leidarljos.github.io/deedar/howto.html)
+- [Concepts](https://leidarljos.github.io/deedar/concepts.html)
+- [Reference](https://leidarljos.github.io/deedar/reference.html)
+- [Explanation](https://leidarljos.github.io/deedar/explanation.html)
+
+## Optional
+
+- [Full technical overview](https://leidarljos.github.io/deedar/llms-full.txt)

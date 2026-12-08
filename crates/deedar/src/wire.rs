@@ -1,23 +1,26 @@
-//! Cap'n-shaped encode/decode of schema/deedar.capnp.
-//! Field numbers match the schema ordinals.
+//! Cap'n Proto wire encode/decode of `schema/deedar.capnp`.
 //!
-//! Every integer in this file is a protocol value, not a limit or a budget.
-//! Request opcodes are the method ordinals on `Deedar` in the schema.
-//! Response opcodes, and the kind, face, source, grant and body tags, are
-//! the same kind of value. The frame header is 8 bytes of magic, then a
-//! little-endian `u32` revision, then a little-endian `u32` payload length.
+//! New frames carry revision 2 (`CapNdeed` magic + LE `u32` rev 2 + LE `u32`
+//! length + standard Cap'n Proto serialized `RequestEnvelope` /
+//! `ResponseEnvelope`). Revision 1 frames written by earlier stores are still
+//! decoded seamlessly on read.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 
+use capnp::message::{Builder, ReaderOptions};
+use capnp::serialize;
 use deed::{
     Body, Deed, DeedId, Error, Evidence, Face, FormField, Grant, Kind, MailMessageId, Measure,
     ProducedBy, Result, Source, Step,
 };
 
+use crate::deedar_capnp;
 use crate::CreateRequest;
 
 const MAGIC: &[u8; 8] = b"CapNdeed";
-const REV: u32 = 1;
+const REV_LEGACY: u32 = 1;
+const REV_CAPNP: u32 = 2;
 
 const OP_CREATE: u8 = 0;
 const OP_GET: u8 = 1;
@@ -56,49 +59,914 @@ pub enum Response {
     Err(String),
 }
 
+fn capnp_err(e: impl std::fmt::Display) -> Error {
+    Error::Decode(e.to_string())
+}
+
+fn reader_options() -> ReaderOptions {
+    let mut opts = ReaderOptions::new();
+    opts.traversal_limit_in_words(Some(64 * 1024 * 1024));
+    opts
+}
+
 pub fn encode_request(req: &Request) -> Result<Vec<u8>> {
-    let mut p = Vec::new();
+    let mut message = Builder::new_default();
+    let mut root = message.init_root::<deedar_capnp::request_envelope::Builder<'_>>();
     match req {
-        Request::Create(c) => {
-            p.push(OP_CREATE);
-            put_create(&mut p, c.as_ref());
-        }
-        Request::Get(id) => {
-            p.push(OP_GET);
-            put_str(&mut p, id.as_str());
-        }
-        Request::List => p.push(OP_LIST),
-        Request::Trail(id) => {
-            p.push(OP_TRAIL);
-            put_str(&mut p, id.as_str());
-        }
-        Request::Delete(id) => {
-            p.push(OP_DELETE);
-            put_str(&mut p, id.as_str());
-        }
-        Request::Evidence(id) => {
-            p.push(OP_EVIDENCE);
-            put_str(&mut p, id.as_str());
-        }
+        Request::Create(c) => write_create_params(root.init_create(), c.as_ref()),
+        Request::Get(id) => root.set_get(id.as_str()),
+        Request::List => root.set_list(()),
+        Request::Trail(id) => root.set_trail(id.as_str()),
+        Request::Delete(id) => root.set_delete(id.as_str()),
+        Request::Evidence(id) => root.set_evidence(id.as_str()),
         Request::Leave { id, dest } => {
-            p.push(OP_LEAVE);
-            put_str(&mut p, id.as_str());
-            put_str(&mut p, &dest.to_string_lossy());
+            let mut lv = root.init_leave();
+            lv.set_id(id.as_str());
+            lv.set_dest(dest.to_string_lossy().as_ref());
         }
-        Request::Timestamp(id) => {
-            p.push(OP_TIMESTAMP);
-            put_str(&mut p, id.as_str());
-        }
-        Request::Current(id) => {
-            p.push(OP_CURRENT);
-            put_str(&mut p, id.as_str());
-        }
+        Request::Timestamp(id) => root.set_timestamp(id.as_str()),
+        Request::Current(id) => root.set_current(id.as_str()),
     }
-    wrap(&p)
+    let mut payload = Vec::new();
+    serialize::write_message(&mut payload, &message).map_err(capnp_err)?;
+    wrap(REV_CAPNP, &payload)
 }
 
 pub fn decode_request(bytes: &[u8]) -> Result<Request> {
-    let p = unwrap(bytes)?;
+    let (rev, payload) = unwrap(bytes)?;
+    match rev {
+        REV_CAPNP => decode_request_capnp(payload),
+        REV_LEGACY => decode_request_legacy(payload),
+        other => Err(Error::Decode(format!("schema rev {other}"))),
+    }
+}
+
+fn decode_request_capnp(payload: &[u8]) -> Result<Request> {
+    let mut cursor = Cursor::new(payload);
+    let reader = serialize::read_message(&mut cursor, reader_options()).map_err(capnp_err)?;
+    let root = reader
+        .get_root::<deedar_capnp::request_envelope::Reader<'_>>()
+        .map_err(capnp_err)?;
+    match root.which().map_err(capnp_err)? {
+        deedar_capnp::request_envelope::Create(c) => {
+            let c = c.map_err(capnp_err)?;
+            Ok(Request::Create(Box::new(read_create_params(c)?)))
+        }
+        deedar_capnp::request_envelope::Get(id) => {
+            let id = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Request::Get(DeedId::parse(id)?))
+        }
+        deedar_capnp::request_envelope::List(()) => Ok(Request::List),
+        deedar_capnp::request_envelope::Trail(id) => {
+            let id = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Request::Trail(DeedId::parse(id)?))
+        }
+        deedar_capnp::request_envelope::Delete(id) => {
+            let id = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Request::Delete(DeedId::parse(id)?))
+        }
+        deedar_capnp::request_envelope::Evidence(id) => {
+            let id = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Request::Evidence(DeedId::parse(id)?))
+        }
+        deedar_capnp::request_envelope::Leave(lv) => {
+            let lv = lv.map_err(capnp_err)?;
+            let id = lv
+                .get_id()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            let dest = lv
+                .get_dest()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            Ok(Request::Leave {
+                id: DeedId::parse(id)?,
+                dest: PathBuf::from(dest),
+            })
+        }
+        deedar_capnp::request_envelope::Timestamp(id) => {
+            let id = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Request::Timestamp(DeedId::parse(id)?))
+        }
+        deedar_capnp::request_envelope::Current(id) => {
+            let id = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Request::Current(DeedId::parse(id)?))
+        }
+    }
+}
+
+pub fn encode_response(resp: &Response) -> Result<Vec<u8>> {
+    let mut message = Builder::new_default();
+    let mut root = message.init_root::<deedar_capnp::response_envelope::Builder<'_>>();
+    match resp {
+        Response::Deed(d) => write_deed(root.init_deed(), d),
+        Response::Created { deed, evidence } => {
+            let mut cr = root.init_created();
+            write_deed(cr.reborrow().init_deed(), deed);
+            write_evidence(cr.init_evidence(), evidence);
+        }
+        Response::Deeds(ds) => {
+            let count = u32::try_from(ds.len())
+                .map_err(|_| Error::Decode("too many deeds in response".into()))?;
+            let mut list = root.init_deeds(count);
+            for (idx, d) in ds.iter().enumerate() {
+                write_deed(list.reborrow().get(idx as u32), d);
+            }
+        }
+        Response::Evidence(ev) => write_evidence(root.init_evidence(), ev),
+        Response::Ok => root.set_ok(()),
+        Response::Err(e) => root.set_err(e.as_str()),
+    }
+    let mut payload = Vec::new();
+    serialize::write_message(&mut payload, &message).map_err(capnp_err)?;
+    wrap(REV_CAPNP, &payload)
+}
+
+pub fn decode_response(bytes: &[u8]) -> Result<Response> {
+    let (rev, payload) = unwrap(bytes)?;
+    match rev {
+        REV_CAPNP => decode_response_capnp(payload),
+        REV_LEGACY => decode_response_legacy(payload),
+        other => Err(Error::Decode(format!("schema rev {other}"))),
+    }
+}
+
+fn decode_response_capnp(payload: &[u8]) -> Result<Response> {
+    let mut cursor = Cursor::new(payload);
+    let reader = serialize::read_message(&mut cursor, reader_options()).map_err(capnp_err)?;
+    let root = reader
+        .get_root::<deedar_capnp::response_envelope::Reader<'_>>()
+        .map_err(capnp_err)?;
+    match root.which().map_err(capnp_err)? {
+        deedar_capnp::response_envelope::Deed(d) => {
+            Ok(Response::Deed(read_deed(d.map_err(capnp_err)?)?))
+        }
+        deedar_capnp::response_envelope::Created(cr) => {
+            let cr = cr.map_err(capnp_err)?;
+            let deed = read_deed(cr.get_deed().map_err(capnp_err)?)?;
+            let evidence = read_evidence(cr.get_evidence().map_err(capnp_err)?)?;
+            Ok(Response::Created { deed, evidence })
+        }
+        deedar_capnp::response_envelope::Deeds(ds) => {
+            let ds = ds.map_err(capnp_err)?;
+            let mut out = Vec::with_capacity(ds.len() as usize);
+            for d in ds.iter() {
+                out.push(read_deed(d)?);
+            }
+            Ok(Response::Deeds(out))
+        }
+        deedar_capnp::response_envelope::Evidence(ev) => {
+            Ok(Response::Evidence(read_evidence(ev.map_err(capnp_err)?)?))
+        }
+        deedar_capnp::response_envelope::Ok(()) => Ok(Response::Ok),
+        deedar_capnp::response_envelope::Err(e) => Ok(Response::Err(
+            e.map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string(),
+        )),
+    }
+}
+
+fn write_create_params(mut b: deedar_capnp::create_params::Builder<'_>, c: &CreateRequest) {
+    b.set_id(c.id.as_ref().map(DeedId::as_str).unwrap_or(""));
+    b.set_name(&c.name);
+    {
+        let mut sources = b.reborrow().init_sources(c.sources.len() as u32);
+        for (idx, s) in c.sources.iter().enumerate() {
+            write_source(sources.reborrow().get(idx as u32), s);
+        }
+    }
+    b.set_agent_id(&c.agent_id);
+    b.set_activity_id(c.activity_id.as_deref().unwrap_or(""));
+    {
+        let mut grants = b.reborrow().init_grants(c.grants.len() as u32);
+        for (idx, g) in c.grants.iter().enumerate() {
+            write_grant(grants.reborrow().get(idx as u32), g);
+        }
+    }
+    write_body(b.reborrow().init_body(), &c.body);
+    b.set_supersedes(c.supersedes.as_ref().map(DeedId::as_str).unwrap_or(""));
+}
+
+fn read_create_params(r: deedar_capnp::create_params::Reader<'_>) -> Result<CreateRequest> {
+    let id = r.get_id().map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+    let name = r
+        .get_name()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?
+        .to_string();
+    let mut sources = Vec::new();
+    for s in r.get_sources().map_err(capnp_err)?.iter() {
+        sources.push(read_source(s)?);
+    }
+    let agent_id = r
+        .get_agent_id()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?
+        .to_string();
+    let act = r
+        .get_activity_id()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?;
+    let mut grants = Vec::new();
+    for g in r.get_grants().map_err(capnp_err)?.iter() {
+        grants.push(read_grant(g)?);
+    }
+    let body = read_body(r.get_body().map_err(capnp_err)?)?;
+    let sup = r
+        .get_supersedes()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?;
+    Ok(CreateRequest {
+        id: if id.is_empty() {
+            None
+        } else {
+            Some(DeedId::parse(id)?)
+        },
+        name,
+        sources,
+        agent_id,
+        activity_id: if act.is_empty() {
+            None
+        } else {
+            Some(act.to_string())
+        },
+        grants,
+        body,
+        supersedes: if sup.is_empty() {
+            None
+        } else {
+            Some(DeedId::parse(sup)?)
+        },
+    })
+}
+
+fn write_source(mut b: deedar_capnp::source::Builder<'_>, s: &Source) {
+    match s {
+        Source::Deed(id) => b.set_deed(id.as_str()),
+        Source::Path(path) => b.set_path(path.to_string_lossy().as_ref()),
+        Source::Url(u) => b.set_url(u.as_str()),
+    }
+}
+
+fn read_source(r: deedar_capnp::source::Reader<'_>) -> Result<Source> {
+    match r.which().map_err(capnp_err)? {
+        deedar_capnp::source::Deed(id) => {
+            let s = id.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Source::deed(DeedId::parse(s)?))
+        }
+        deedar_capnp::source::Path(p) => {
+            let s = p.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Ok(Source::path(s))
+        }
+        deedar_capnp::source::Url(u) => {
+            let s = u.map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+            Source::url(s)
+        }
+    }
+}
+
+fn write_grant(mut b: deedar_capnp::grant::Builder<'_>, g: &Grant) {
+    match g {
+        Grant::Host(h) => b.set_host(h.as_str()),
+        Grant::Path(p) => b.set_path(p.to_string_lossy().as_ref()),
+    }
+}
+
+fn read_grant(r: deedar_capnp::grant::Reader<'_>) -> Result<Grant> {
+    match r.which().map_err(capnp_err)? {
+        deedar_capnp::grant::Host(h) => Ok(Grant::Host(
+            h.map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string(),
+        )),
+        deedar_capnp::grant::Path(p) => Ok(Grant::Path(PathBuf::from(
+            p.map_err(capnp_err)?.to_str().map_err(capnp_err)?,
+        ))),
+    }
+}
+
+fn write_produced(mut b: deedar_capnp::produced_by::Builder<'_>, pb: &ProducedBy) {
+    b.set_agent_id(&pb.agent_id);
+    b.set_activity_id(pb.activity_id.as_deref().unwrap_or(""));
+}
+
+fn read_produced(r: deedar_capnp::produced_by::Reader<'_>) -> Result<ProducedBy> {
+    let agent_id = r
+        .get_agent_id()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?
+        .to_string();
+    let act = r
+        .get_activity_id()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?;
+    Ok(ProducedBy {
+        agent_id,
+        activity_id: if act.is_empty() {
+            None
+        } else {
+            Some(act.to_string())
+        },
+    })
+}
+
+fn to_capnp_kind(k: &Kind) -> deedar_capnp::Kind {
+    match k {
+        Kind::File => deedar_capnp::Kind::File,
+        Kind::Set => deedar_capnp::Kind::Set,
+        Kind::Quote => deedar_capnp::Kind::Quote,
+        Kind::Patch => deedar_capnp::Kind::Patch,
+        Kind::MailDraft => deedar_capnp::Kind::MailDraft,
+        Kind::Clip => deedar_capnp::Kind::Clip,
+        Kind::Page => deedar_capnp::Kind::Page,
+        Kind::Form => deedar_capnp::Kind::Form,
+        Kind::Table => deedar_capnp::Kind::Table,
+        Kind::Procedure => deedar_capnp::Kind::Procedure,
+        Kind::Event => deedar_capnp::Kind::Event,
+    }
+}
+
+fn from_capnp_kind(k: deedar_capnp::Kind) -> Kind {
+    match k {
+        deedar_capnp::Kind::File => Kind::File,
+        deedar_capnp::Kind::Set => Kind::Set,
+        deedar_capnp::Kind::Quote => Kind::Quote,
+        deedar_capnp::Kind::Patch => Kind::Patch,
+        deedar_capnp::Kind::MailDraft => Kind::MailDraft,
+        deedar_capnp::Kind::Clip => Kind::Clip,
+        deedar_capnp::Kind::Page => Kind::Page,
+        deedar_capnp::Kind::Form => Kind::Form,
+        deedar_capnp::Kind::Table => Kind::Table,
+        deedar_capnp::Kind::Procedure => Kind::Procedure,
+        deedar_capnp::Kind::Event => Kind::Event,
+    }
+}
+
+fn to_capnp_face(f: Face) -> deedar_capnp::Face {
+    match f {
+        Face::Syntax => deedar_capnp::Face::Syntax,
+        Face::Sheet => deedar_capnp::Face::Sheet,
+        Face::Letter => deedar_capnp::Face::Letter,
+        Face::Waveform => deedar_capnp::Face::Waveform,
+        Face::Document => deedar_capnp::Face::Document,
+    }
+}
+
+fn from_capnp_face(f: deedar_capnp::Face) -> Face {
+    match f {
+        deedar_capnp::Face::Syntax => Face::Syntax,
+        deedar_capnp::Face::Sheet => Face::Sheet,
+        deedar_capnp::Face::Letter => Face::Letter,
+        deedar_capnp::Face::Waveform => Face::Waveform,
+        deedar_capnp::Face::Document => Face::Document,
+    }
+}
+
+fn write_body(b: deedar_capnp::body::Builder<'_>, body: &Body) {
+    match body {
+        Body::File { path, media_type } => {
+            let mut f = b.init_file();
+            f.set_path(path.to_string_lossy().as_ref());
+            f.set_media_type(media_type.as_deref().unwrap_or(""));
+        }
+        Body::Set { title, members } => {
+            let mut s = b.init_set();
+            s.set_title(title);
+            let mut list = s.init_members(members.len() as u32);
+            for (idx, m) in members.iter().enumerate() {
+                list.set(idx as u32, m.to_string_lossy().as_ref());
+            }
+        }
+        Body::Quote {
+            edition,
+            start,
+            end,
+            excerpt,
+            urls,
+        } => {
+            let mut q = b.init_quote();
+            q.set_edition(edition);
+            q.set_start(*start);
+            q.set_end(*end);
+            q.set_excerpt(excerpt);
+            let mut list = q.init_urls(urls.len() as u32);
+            for (idx, u) in urls.iter().enumerate() {
+                list.set(idx as u32, u.as_str());
+            }
+        }
+        Body::Patch {
+            tree,
+            diffs,
+            functionaries,
+        } => {
+            let mut p = b.init_patch();
+            p.set_tree(tree);
+            {
+                let mut list = p.reborrow().init_diffs(diffs.len() as u32);
+                for (idx, d) in diffs.iter().enumerate() {
+                    list.set(idx as u32, d.to_string_lossy().as_ref());
+                }
+            }
+            let mut flist = p.init_functionaries(functionaries.len() as u32);
+            for (idx, f) in functionaries.iter().enumerate() {
+                flist.set(idx as u32, f.as_str());
+            }
+        }
+        Body::MailDraft {
+            message_id,
+            in_reply_to,
+            subject,
+            path,
+        } => {
+            let mut m = b.init_mail_draft();
+            m.set_message_id(message_id.as_str());
+            m.set_in_reply_to(
+                in_reply_to
+                    .as_ref()
+                    .map(MailMessageId::as_str)
+                    .unwrap_or(""),
+            );
+            m.set_subject(subject);
+            m.set_path(path.to_string_lossy().as_ref());
+        }
+        Body::Clip {
+            sources,
+            in_point,
+            out_point,
+            duration,
+            path,
+        } => {
+            let mut c = b.init_clip();
+            {
+                let mut list = c.reborrow().init_sources(sources.len() as u32);
+                for (idx, s) in sources.iter().enumerate() {
+                    list.set(idx as u32, s.to_string_lossy().as_ref());
+                }
+            }
+            c.set_in_point(*in_point);
+            c.set_out_point(*out_point);
+            c.set_duration(*duration);
+            c.set_path(path.to_string_lossy().as_ref());
+        }
+        Body::Page { url, snapshot } => {
+            let mut p = b.init_page();
+            p.set_url(url);
+            p.set_snapshot(snapshot.to_string_lossy().as_ref());
+        }
+        Body::Form {
+            blank,
+            fields,
+            path,
+        } => {
+            let mut f = b.init_form();
+            f.set_blank(blank);
+            {
+                let mut list = f.reborrow().init_fields(fields.len() as u32);
+                for (idx, field) in fields.iter().enumerate() {
+                    let mut entry = list.reborrow().get(idx as u32);
+                    entry.set_name(&field.name);
+                    entry.set_value(&field.value);
+                }
+            }
+            f.set_path(path.to_string_lossy().as_ref());
+        }
+        Body::Table { measures } => {
+            let t = b.init_table();
+            let mut list = t.init_measures(measures.len() as u32);
+            for (idx, m) in measures.iter().enumerate() {
+                let mut entry = list.reborrow().get(idx as u32);
+                entry.set_name(&m.name);
+                entry.set_value(&m.value);
+            }
+        }
+        Body::Procedure { steps } => {
+            let p = b.init_procedure();
+            let mut list = p.init_steps(steps.len() as u32);
+            for (idx, s) in steps.iter().enumerate() {
+                let mut entry = list.reborrow().get(idx as u32);
+                entry.set_text(&s.text);
+                entry.set_done(s.done);
+            }
+        }
+        Body::Event { when, where_, who } => {
+            let mut e = b.init_event();
+            e.set_when(when);
+            e.set_where(where_);
+            e.set_who(who);
+        }
+    }
+}
+
+fn read_body(r: deedar_capnp::body::Reader<'_>) -> Result<Body> {
+    match r.which().map_err(capnp_err)? {
+        deedar_capnp::body::File(f) => {
+            let f = f.map_err(capnp_err)?;
+            let path = f
+                .get_path()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            let mt = f
+                .get_media_type()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            Ok(Body::File {
+                path: PathBuf::from(path),
+                media_type: if mt.is_empty() {
+                    None
+                } else {
+                    Some(mt.to_string())
+                },
+            })
+        }
+        deedar_capnp::body::Set(s) => {
+            let s = s.map_err(capnp_err)?;
+            let title = s
+                .get_title()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let mut members = Vec::new();
+            for m in s.get_members().map_err(capnp_err)?.iter() {
+                members.push(PathBuf::from(
+                    m.map_err(capnp_err)?.to_str().map_err(capnp_err)?,
+                ));
+            }
+            Ok(Body::Set { title, members })
+        }
+        deedar_capnp::body::Quote(q) => {
+            let q = q.map_err(capnp_err)?;
+            let edition = q
+                .get_edition()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let excerpt = q
+                .get_excerpt()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let mut urls = Vec::new();
+            for u in q.get_urls().map_err(capnp_err)?.iter() {
+                urls.push(
+                    u.map_err(capnp_err)?
+                        .to_str()
+                        .map_err(capnp_err)?
+                        .to_string(),
+                );
+            }
+            Ok(Body::Quote {
+                edition,
+                start: q.get_start(),
+                end: q.get_end(),
+                excerpt,
+                urls,
+            })
+        }
+        deedar_capnp::body::Patch(p) => {
+            let p = p.map_err(capnp_err)?;
+            let tree = p
+                .get_tree()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let mut diffs = Vec::new();
+            for d in p.get_diffs().map_err(capnp_err)?.iter() {
+                diffs.push(PathBuf::from(
+                    d.map_err(capnp_err)?.to_str().map_err(capnp_err)?,
+                ));
+            }
+            let mut functionaries = Vec::new();
+            for f in p.get_functionaries().map_err(capnp_err)?.iter() {
+                functionaries.push(
+                    f.map_err(capnp_err)?
+                        .to_str()
+                        .map_err(capnp_err)?
+                        .to_string(),
+                );
+            }
+            Ok(Body::Patch {
+                tree,
+                diffs,
+                functionaries,
+            })
+        }
+        deedar_capnp::body::MailDraft(m) => {
+            let m = m.map_err(capnp_err)?;
+            let mid = m
+                .get_message_id()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            let irt = m
+                .get_in_reply_to()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            let subject = m
+                .get_subject()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let path = m
+                .get_path()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            Ok(Body::MailDraft {
+                message_id: MailMessageId::parse(mid)?,
+                in_reply_to: if irt.is_empty() {
+                    None
+                } else {
+                    Some(MailMessageId::parse(irt)?)
+                },
+                subject,
+                path: PathBuf::from(path),
+            })
+        }
+        deedar_capnp::body::Clip(c) => {
+            let c = c.map_err(capnp_err)?;
+            let mut sources = Vec::new();
+            for s in c.get_sources().map_err(capnp_err)?.iter() {
+                sources.push(PathBuf::from(
+                    s.map_err(capnp_err)?.to_str().map_err(capnp_err)?,
+                ));
+            }
+            let path = c
+                .get_path()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            Ok(Body::Clip {
+                sources,
+                in_point: c.get_in_point(),
+                out_point: c.get_out_point(),
+                duration: c.get_duration(),
+                path: PathBuf::from(path),
+            })
+        }
+        deedar_capnp::body::Page(p) => {
+            let p = p.map_err(capnp_err)?;
+            let url = p
+                .get_url()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let snapshot = p
+                .get_snapshot()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            Ok(Body::Page {
+                url,
+                snapshot: PathBuf::from(snapshot),
+            })
+        }
+        deedar_capnp::body::Form(f) => {
+            let f = f.map_err(capnp_err)?;
+            let blank = f
+                .get_blank()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let mut fields = Vec::new();
+            for field in f.get_fields().map_err(capnp_err)?.iter() {
+                let name = field
+                    .get_name()
+                    .map_err(capnp_err)?
+                    .to_str()
+                    .map_err(capnp_err)?
+                    .to_string();
+                let value = field
+                    .get_value()
+                    .map_err(capnp_err)?
+                    .to_str()
+                    .map_err(capnp_err)?
+                    .to_string();
+                fields.push(FormField { name, value });
+            }
+            let path = f
+                .get_path()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?;
+            Ok(Body::Form {
+                blank,
+                fields,
+                path: PathBuf::from(path),
+            })
+        }
+        deedar_capnp::body::Table(t) => {
+            let t = t.map_err(capnp_err)?;
+            let mut measures = Vec::new();
+            for m in t.get_measures().map_err(capnp_err)?.iter() {
+                let name = m
+                    .get_name()
+                    .map_err(capnp_err)?
+                    .to_str()
+                    .map_err(capnp_err)?
+                    .to_string();
+                let value = m
+                    .get_value()
+                    .map_err(capnp_err)?
+                    .to_str()
+                    .map_err(capnp_err)?
+                    .to_string();
+                measures.push(Measure { name, value });
+            }
+            Ok(Body::Table { measures })
+        }
+        deedar_capnp::body::Procedure(p) => {
+            let p = p.map_err(capnp_err)?;
+            let mut steps = Vec::new();
+            for s in p.get_steps().map_err(capnp_err)?.iter() {
+                let text = s
+                    .get_text()
+                    .map_err(capnp_err)?
+                    .to_str()
+                    .map_err(capnp_err)?
+                    .to_string();
+                steps.push(Step {
+                    text,
+                    done: s.get_done(),
+                });
+            }
+            Ok(Body::Procedure { steps })
+        }
+        deedar_capnp::body::Event(e) => {
+            let e = e.map_err(capnp_err)?;
+            let when = e
+                .get_when()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let where_ = e
+                .get_where()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            let who = e
+                .get_who()
+                .map_err(capnp_err)?
+                .to_str()
+                .map_err(capnp_err)?
+                .to_string();
+            Ok(Body::Event { when, where_, who })
+        }
+    }
+}
+
+fn write_deed(mut b: deedar_capnp::deed::Builder<'_>, d: &Deed) {
+    b.set_id(d.id.as_str());
+    b.set_kind(to_capnp_kind(&d.kind));
+    b.set_name(&d.name);
+    {
+        let mut paths = b.reborrow().init_paths(d.paths.len() as u32);
+        for (idx, p) in d.paths.iter().enumerate() {
+            paths.set(idx as u32, p.to_string_lossy().as_ref());
+        }
+    }
+    {
+        let mut sources = b.reborrow().init_sources(d.sources.len() as u32);
+        for (idx, s) in d.sources.iter().enumerate() {
+            write_source(sources.reborrow().get(idx as u32), s);
+        }
+    }
+    write_produced(b.reborrow().init_produced_by(), &d.produced_by);
+    {
+        let mut grants = b.reborrow().init_grants(d.grants.len() as u32);
+        for (idx, g) in d.grants.iter().enumerate() {
+            write_grant(grants.reborrow().get(idx as u32), g);
+        }
+    }
+    b.set_face(to_capnp_face(d.face));
+    write_body(b.init_body(), &d.body);
+}
+
+fn read_deed(r: deedar_capnp::deed::Reader<'_>) -> Result<Deed> {
+    let id = r.get_id().map_err(capnp_err)?.to_str().map_err(capnp_err)?;
+    let kind = from_capnp_kind(r.get_kind().map_err(capnp_err)?);
+    let name = r
+        .get_name()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?
+        .to_string();
+    let mut paths = Vec::new();
+    for p in r.get_paths().map_err(capnp_err)?.iter() {
+        paths.push(PathBuf::from(
+            p.map_err(capnp_err)?.to_str().map_err(capnp_err)?,
+        ));
+    }
+    let mut sources = Vec::new();
+    for s in r.get_sources().map_err(capnp_err)?.iter() {
+        sources.push(read_source(s)?);
+    }
+    let produced_by = read_produced(r.get_produced_by().map_err(capnp_err)?)?;
+    let mut grants = Vec::new();
+    for g in r.get_grants().map_err(capnp_err)?.iter() {
+        grants.push(read_grant(g)?);
+    }
+    let face = from_capnp_face(r.get_face().map_err(capnp_err)?);
+    let body = read_body(r.get_body().map_err(capnp_err)?)?;
+    Ok(Deed {
+        id: DeedId::parse(id)?,
+        kind,
+        name,
+        paths,
+        sources,
+        produced_by,
+        grants,
+        face,
+        body,
+    })
+}
+
+fn write_evidence(mut b: deedar_capnp::evidence::Builder<'_>, ev: &Evidence) {
+    b.set_deed_id(ev.deed_id.as_str());
+    write_produced(b.reborrow().init_produced_by(), &ev.produced_by);
+    {
+        let mut grants = b.reborrow().init_grants(ev.grants.len() as u32);
+        for (idx, g) in ev.grants.iter().enumerate() {
+            write_grant(grants.reborrow().get(idx as u32), g);
+        }
+    }
+    b.set_unix_time(ev.unix_time);
+    b.set_signature(&ev.signature);
+}
+
+fn read_evidence(r: deedar_capnp::evidence::Reader<'_>) -> Result<Evidence> {
+    let deed_id = r
+        .get_deed_id()
+        .map_err(capnp_err)?
+        .to_str()
+        .map_err(capnp_err)?;
+    let produced_by = read_produced(r.get_produced_by().map_err(capnp_err)?)?;
+    let mut grants = Vec::new();
+    for g in r.get_grants().map_err(capnp_err)?.iter() {
+        grants.push(read_grant(g)?);
+    }
+    let unix_time = r.get_unix_time();
+    let signature = r.get_signature().map_err(capnp_err)?.to_vec();
+    Ok(Evidence {
+        deed_id: DeedId::parse(deed_id)?,
+        produced_by,
+        grants,
+        unix_time,
+        signature,
+    })
+}
+
+fn wrap(rev: u32, payload: &[u8]) -> Result<Vec<u8>> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| Error::Decode("deedar frame exceeds u32 length".into()))?;
+    // 8 + 4 + 4: magic, schema revision, payload length.
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&rev.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn unwrap(bytes: &[u8]) -> Result<(u32, &[u8])> {
+    if bytes.len() < 16 || &bytes[..8] != MAGIC {
+        return Err(Error::Decode("not a deedar Cap'n frame".into()));
+    }
+    let rev = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    if bytes.len() < 16 + n {
+        return Err(Error::Decode("truncated".into()));
+    }
+    Ok((rev, &bytes[16..16 + n]))
+}
+
+// --- Legacy revision 1 decoder & canonical deed_bytes() ---
+// Canonical `deed_bytes()` stays byte-stable so existing SHA-256 digests,
+// Merkle log entries, Ed25519 host signatures and handover receipts match.
+
+fn decode_request_legacy(p: &[u8]) -> Result<Request> {
     let (op, rest) = p
         .split_first()
         .ok_or_else(|| Error::Decode("empty".into()))?;
@@ -123,40 +991,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request> {
     }
 }
 
-pub fn encode_response(resp: &Response) -> Result<Vec<u8>> {
-    let mut p = Vec::new();
-    match resp {
-        Response::Deed(d) => {
-            p.push(OP_DEED);
-            put_deed(&mut p, d);
-        }
-        Response::Created { deed, evidence } => {
-            p.push(OP_DEED_EVIDENCE);
-            put_deed(&mut p, deed);
-            put_evidence(&mut p, evidence);
-        }
-        Response::Evidence(ev) => {
-            p.push(OP_EVIDENCE_OK);
-            put_evidence(&mut p, ev);
-        }
-        Response::Deeds(ds) => {
-            p.push(OP_DEEDS);
-            put_u32(&mut p, ds.len() as u32);
-            for d in ds {
-                put_deed(&mut p, d);
-            }
-        }
-        Response::Ok => p.push(OP_OK),
-        Response::Err(e) => {
-            p.push(OP_ERR);
-            put_str(&mut p, e);
-        }
-    }
-    wrap(&p)
-}
-
-pub fn decode_response(bytes: &[u8]) -> Result<Response> {
-    let p = unwrap(bytes)?;
+fn decode_response_legacy(p: &[u8]) -> Result<Response> {
     let (op, mut rest) = p
         .split_first()
         .ok_or_else(|| Error::Decode("empty".into()))?;
@@ -183,32 +1018,6 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
         OP_ERR => Ok(Response::Err(take_str(rest)?.0)),
         _ => Err(Error::Decode(format!("bad response op {op}"))),
     }
-}
-
-fn wrap(payload: &[u8]) -> Result<Vec<u8>> {
-    // 8 + 4 + 4. The header width is the frame described at the top of this file.
-    let mut out = Vec::with_capacity(16 + payload.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&REV.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-fn unwrap(bytes: &[u8]) -> Result<&[u8]> {
-    // Magic, revision, length, at the widths named above.
-    if bytes.len() < 16 || &bytes[..8] != MAGIC {
-        return Err(Error::Decode("not a deedar Cap'n frame".into()));
-    }
-    let rev = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if rev != REV {
-        return Err(Error::Decode(format!("schema rev {rev}")));
-    }
-    let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    if bytes.len() < 16 + n {
-        return Err(Error::Decode("truncated".into()));
-    }
-    Ok(&bytes[16..16 + n])
 }
 
 fn put_u32(p: &mut Vec<u8>, n: u32) {
@@ -256,23 +1065,6 @@ fn take_str(p: &[u8]) -> Result<(String, &[u8])> {
     }
     let s = std::str::from_utf8(&p[4..4 + n]).map_err(|e| Error::Decode(e.to_string()))?;
     Ok((s.to_string(), &p[4 + n..]))
-}
-
-fn put_create(p: &mut Vec<u8>, c: &CreateRequest) {
-    put_str(p, c.id.as_ref().map(|i| i.as_str()).unwrap_or(""));
-    put_str(p, &c.name);
-    put_u32(p, c.sources.len() as u32);
-    for s in &c.sources {
-        put_source(p, s);
-    }
-    put_str(p, &c.agent_id);
-    put_str(p, c.activity_id.as_deref().unwrap_or(""));
-    put_u32(p, c.grants.len() as u32);
-    for g in &c.grants {
-        put_grant(p, g);
-    }
-    put_body(p, &c.body);
-    put_str(p, c.supersedes.as_ref().map(|id| id.as_str()).unwrap_or(""));
 }
 
 fn take_create(mut p: &[u8]) -> Result<CreateRequest> {
@@ -863,18 +1655,6 @@ fn take_deed(mut p: &[u8]) -> Result<(Deed, &[u8])> {
     ))
 }
 
-fn put_evidence(p: &mut Vec<u8>, ev: &Evidence) {
-    put_str(p, ev.deed_id.as_str());
-    put_produced(p, &ev.produced_by);
-    put_u32(p, ev.grants.len() as u32);
-    for g in &ev.grants {
-        put_grant(p, g);
-    }
-    put_u64(p, ev.unix_time);
-    put_u32(p, ev.signature.len() as u32);
-    p.extend_from_slice(&ev.signature);
-}
-
 fn take_evidence(mut p: &[u8]) -> Result<(Evidence, &[u8])> {
     let (id, r) = take_str(p)?;
     p = r;
@@ -906,4 +1686,197 @@ fn take_evidence(mut p: &[u8]) -> Result<(Evidence, &[u8])> {
         },
         &p[sl..],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_deed(kind: Kind, body: Body) -> Deed {
+        Deed {
+            id: DeedId::parse(&format!("deed-{}-sample", kind.token())).unwrap(),
+            kind,
+            name: "sample".into(),
+            paths: vec![PathBuf::from(
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )],
+            sources: vec![
+                Source::deed(DeedId::parse("deed-file-prev").unwrap()),
+                Source::path("/tmp/in"),
+                Source::url("https://example.org/doc").unwrap(),
+            ],
+            produced_by: ProducedBy {
+                agent_id: "seat-a".into(),
+                activity_id: Some("act-1".into()),
+            },
+            grants: vec![
+                Grant::Host("example.org".into()),
+                Grant::Path(PathBuf::from("/tmp")),
+            ],
+            face: Face::Document,
+            body,
+        }
+    }
+
+    #[test]
+    fn capnp_rev2_request_and_response_roundtrip_all_variants() {
+        let bodies = vec![
+            (
+                Kind::File,
+                Body::File {
+                    path: PathBuf::from("a.txt"),
+                    media_type: Some("text/plain".into()),
+                },
+            ),
+            (
+                Kind::Set,
+                Body::Set {
+                    title: "bundle".into(),
+                    members: vec![PathBuf::from("m1"), PathBuf::from("m2")],
+                },
+            ),
+            (
+                Kind::Quote,
+                Body::Quote {
+                    edition: "ed1".into(),
+                    start: 10,
+                    end: 42,
+                    excerpt: "hello".into(),
+                    urls: vec!["https://example.org/q".into()],
+                },
+            ),
+            (
+                Kind::Patch,
+                Body::Patch {
+                    tree: "abc123".into(),
+                    diffs: vec![PathBuf::from("0001.patch")],
+                    functionaries: vec!["rev1".into()],
+                },
+            ),
+            (
+                Kind::MailDraft,
+                Body::MailDraft {
+                    message_id: MailMessageId::parse("<a@example.org>").unwrap(),
+                    in_reply_to: Some(MailMessageId::parse("<b@example.org>").unwrap()),
+                    subject: "subj".into(),
+                    path: PathBuf::from("draft.eml"),
+                },
+            ),
+            (
+                Kind::Clip,
+                Body::Clip {
+                    sources: vec![PathBuf::from("a.wav")],
+                    in_point: 1.5,
+                    out_point: 4.25,
+                    duration: 2.75,
+                    path: PathBuf::from("clip.wav"),
+                },
+            ),
+            (
+                Kind::Page,
+                Body::Page {
+                    url: "https://example.org/p".into(),
+                    snapshot: PathBuf::from("snap.html"),
+                },
+            ),
+            (
+                Kind::Form,
+                Body::Form {
+                    blank: "f1".into(),
+                    fields: vec![FormField {
+                        name: "k".into(),
+                        value: "v".into(),
+                    }],
+                    path: PathBuf::from("form.pdf"),
+                },
+            ),
+            (
+                Kind::Table,
+                Body::Table {
+                    measures: vec![Measure {
+                        name: "m".into(),
+                        value: "1.0".into(),
+                    }],
+                },
+            ),
+            (
+                Kind::Procedure,
+                Body::Procedure {
+                    steps: vec![Step {
+                        text: "step 1".into(),
+                        done: true,
+                    }],
+                },
+            ),
+            (
+                Kind::Event,
+                Body::Event {
+                    when: "2026-12-07".into(),
+                    where_: "lab".into(),
+                    who: "owner".into(),
+                },
+            ),
+        ];
+
+        for (kind, body) in bodies {
+            let deed = sample_deed(kind, body.clone());
+            let frame = encode_response(&Response::Deed(deed.clone())).unwrap();
+            assert_eq!(&frame[..8], MAGIC);
+            assert_eq!(
+                u32::from_le_bytes(frame[8..12].try_into().unwrap()),
+                REV_CAPNP
+            );
+            match decode_response(&frame).unwrap() {
+                Response::Deed(got) => assert_eq!(got, deed),
+                _ => panic!("expected Response::Deed"),
+            }
+
+            let req = Request::Create(Box::new(CreateRequest {
+                id: Some(deed.id.clone()),
+                name: deed.name.clone(),
+                sources: deed.sources.clone(),
+                agent_id: deed.produced_by.agent_id.clone(),
+                activity_id: deed.produced_by.activity_id.clone(),
+                grants: deed.grants.clone(),
+                body,
+                supersedes: Some(DeedId::parse("deed-file-old").unwrap()),
+            }));
+            let rframe = encode_request(&req).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(rframe[8..12].try_into().unwrap()),
+                REV_CAPNP
+            );
+            match decode_request(&rframe).unwrap() {
+                Request::Create(got) => {
+                    assert_eq!(got.id, Some(deed.id));
+                    assert_eq!(
+                        got.supersedes,
+                        Some(DeedId::parse("deed-file-old").unwrap())
+                    );
+                }
+                _ => panic!("expected Request::Create"),
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_rev1_response_still_decodes() {
+        let deed = sample_deed(
+            Kind::Quote,
+            Body::Quote {
+                edition: "ed".into(),
+                start: 0,
+                end: 3,
+                excerpt: "abc".into(),
+                urls: vec!["https://example.org".into()],
+            },
+        );
+        let mut legacy_payload = vec![OP_DEED];
+        put_deed(&mut legacy_payload, &deed);
+        let frame = wrap(REV_LEGACY, &legacy_payload).unwrap();
+        match decode_response(&frame).unwrap() {
+            Response::Deed(got) => assert_eq!(got, deed),
+            _ => panic!("expected legacy Response::Deed"),
+        }
+    }
 }
