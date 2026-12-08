@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "deedar"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "capnp",
  "criterion",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "deedar-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "deedar",
  "deedar-deed",
@@ -400,14 +400,14 @@ dependencies = [
 
 [[package]]
 name = "deedar-deed"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "deedar-mcp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "deedar",
@@ -1123,7 +1123,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rfc9162"
 version = "0.8.1"
-source = "git+https://github.com/stackhands/rfc9162?tag=v0.8.1#cfbdb9e90aacc755d772e62b887324ea3bb378c9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "772ad38cd8eef99023ff6f0f39155e5d79067f73a92af51d63040a47fd3dbddc"
 dependencies = [
  "sha2 0.10.9",
 ]

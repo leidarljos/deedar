@@ -1,3 +1,11 @@
+0.8.1 (2026-12-08)
+------------------
+
+Fixes
+~~~~~
+
+- Depend on the published ``rfc9162`` ``0.8.1`` crate from crates.io instead of a git tag so ``deedar`` publishes cleanly to crates.io.
+
 0.8.0 (2026-12-08)
 ------------------
 
@@ -8,6 +16,8 @@ Features
 
 0.7.1 (2026-11-18)
 ------------------
+
+.. _fixes-1:
 
 Fixes
 ~~~~~
@@ -64,7 +74,7 @@ Features
 - ``deedar list`` and ``deedar_list`` take optional kind, agent and text, and return the matching deeds in accession order.
 - create, evidence and export stream a product file, so a large file no longer costs its size in memory.
 
-.. _fixes-1:
+.. _fixes-2:
 
 Fixes
 ~~~~~

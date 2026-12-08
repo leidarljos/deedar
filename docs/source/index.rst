@@ -9,7 +9,7 @@
      </div>
    </div>
 
-This site documents deedar 0.8.0.
+This site documents deedar 0.8.1.
 
 Why
 ===
