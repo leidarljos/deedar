@@ -225,7 +225,12 @@ fn seed_bytes(raw: &std::ffi::OsStr) -> Option<[u8; 32]> {
     Some(seed)
 }
 
-fn read_seed_file(path: &Path) -> Result<SigningKey> {
+/// Read a 32-byte Ed25519 seed file into a [`SigningKey`].
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or is not 32 bytes.
+pub fn read_seed_file(path: &Path) -> Result<SigningKey> {
     let bytes = fs::read(path).map_err(|e| Error::Io(e.to_string()))?;
     let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         Error::Io(format!(

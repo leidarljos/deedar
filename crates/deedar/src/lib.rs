@@ -21,14 +21,17 @@ mod fs;
 mod host;
 mod import;
 mod leave;
+pub mod lineage;
 pub mod log;
 mod lookup;
 mod migrate;
 pub mod receipt;
+pub mod slsa;
 mod timestamp;
 mod url;
 pub mod vouch;
 mod wire;
+pub mod witness;
 
 pub use attest::{Demand, Policy};
 pub use current::Walk;
@@ -40,16 +43,27 @@ pub use digest::{deed_digest, resolve};
 pub use fs::{is_write_once_addr, FsStore};
 pub use fs::{Audit, Exporter, Missing};
 pub use import::{Imported, UnsignedHead};
+pub use lineage::{LineageEdge, LineageGraph, LineageNode};
 pub use log::{Entry as LogEntry, Head as LogHead};
 pub use lookup::{explain_accession, prefix_matches, PREFIX_CANDIDATES_SHOWN};
 pub use receipt::{
     check_handover, check_since, kept_head, sign_head, Bridge, Handover, Receipt, SignedHead,
+};
+pub use slsa::{
+    cosign_dsse, dsse_pae, sign_dsse, statement_for_deed, verify_dsse_threshold, DsseEnvelope,
+    DsseSignature, DsseVerification, InTotoStatement, InTotoSubject, ResourceDescriptor,
+    SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails,
+    DEEDAR_BUILD_TYPE_V1, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1,
 };
 pub use timestamp::{imprint_hash, timestamp_req};
 pub use url::{default_store, open, StoreUrl};
 pub use vouch::{Checked, Vouch};
 pub use wire::{
     decode_request, decode_response, encode_request, encode_response, Request, Response,
+};
+pub use witness::{
+    c2sp_key_id, cosign_checkpoint, cosignature_v1_message, detect_equivocation, sign_checkpoint,
+    verify_checkpoint, Checkpoint, EquivocationVerdict, NoteSignature, VerifiedCheckpoint,
 };
 
 /// Status of `deedar check` and `deedar vouch check` when the check finished
@@ -416,6 +430,85 @@ impl Client {
     pub fn accept_host_signer(&mut self) -> Result<Option<(String, bool)>> {
         self.store.accept_host_signer()
     }
+
+    /// Build the transitive provenance lineage DAG (`Source::Deed` and
+    /// `.supersedes` sidecars) rooted at `id`, optionally verifying every
+    /// ancestor's cryptographic evidence.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `id` itself cannot be loaded from the store.
+    pub fn build_lineage(&self, id: &DeedId, verify_evidence: bool) -> Result<LineageGraph> {
+        self.store.build_lineage(id, verify_evidence)
+    }
+
+    /// Emit a C2SP `tlog-checkpoint` signed with the configured host Ed25519 key.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log cannot be read or no host signing key is configured.
+    pub fn signed_checkpoint(&self, origin: &str, signer_name: &str) -> Result<Checkpoint> {
+        let head = self.store.log_head()?;
+        let key = crate::host::load_signing_key()?.ok_or_else(|| {
+            deed::Error::Evidence(
+                "no signing key: set DEEDAR_HOST_SIGNING_KEY to a 32 byte seed outside the store"
+                    .into(),
+            )
+        })?;
+        crate::witness::sign_checkpoint(origin, &head, signer_name, &key)
+    }
+
+    /// Emit an in-toto Statement v1 / SLSA Provenance v1 attestation wrapped
+    /// in a DSSE v1 envelope signed with the configured host Ed25519 key.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `id` cannot be read, evidence is unavailable, or no host
+    /// signing key is configured.
+    pub fn attest_slsa(&mut self, id: &DeedId, builder_id: &str) -> Result<DsseEnvelope> {
+        let deed = self.get(id)?;
+        let ev = self.evidence(id)?;
+        let digest = crate::digest::deed_digest(&deed);
+        let stmt = crate::slsa::statement_for_deed(&deed, &digest, builder_id, ev.unix_time);
+        let payload =
+            serde_json::to_vec(&stmt).map_err(|e| deed::Error::Io(format!("slsa json: {e}")))?;
+        let key = crate::host::load_signing_key()?.ok_or_else(|| {
+            deed::Error::Evidence(
+                "no signing key: set DEEDAR_HOST_SIGNING_KEY to a 32 byte seed outside the store"
+                    .into(),
+            )
+        })?;
+        Ok(crate::slsa::sign_dsse(
+            crate::slsa::IN_TOTO_PAYLOAD_TYPE,
+            &payload,
+            &key,
+        ))
+    }
+}
+
+/// Load a 32-byte Ed25519 seed file as a signing key for witness cosigning or DSSE cosigning.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or is not 32 bytes.
+pub fn load_seed_file(path: &Path) -> Result<ed25519_dalek::SigningKey> {
+    crate::host::read_seed_file(path)
+}
+
+/// Load the configured host Ed25519 signing key (`DEEDAR_HOST_SIGNING_KEY` or default path).
+///
+/// # Errors
+///
+/// Fails when the configured key is unreadable or malformed.
+pub fn load_host_signing_key() -> Result<Option<ed25519_dalek::SigningKey>> {
+    crate::host::load_signing_key()
+}
+
+/// Parse a 64-character lowercase/uppercase hex Ed25519 verifying key.
+#[must_use]
+pub fn parse_ed25519_pubkey_hex(raw: &str) -> Option<[u8; 32]> {
+    let raw = raw.strip_prefix("ed25519:").unwrap_or(raw);
+    crate::attest::from_hex(raw)
 }
 
 fn map_err(msg: &str) -> deed::Error {
