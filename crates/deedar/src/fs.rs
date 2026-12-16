@@ -289,27 +289,105 @@ type FileStamp = (u64, u64, i64, i64, i64, i64);
 type FileStamp = (u64, Option<std::time::SystemTime>);
 
 #[cfg(unix)]
-fn path_stamp(path: &Path) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path)
-        .map(|m| {
-            (
-                m.len(),
-                m.ino(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            )
-        })
-        .unwrap_or((0, 0, 0, 0, 0, 0))
+fn empty_stamp() -> FileStamp {
+    (0, 0, 0, 0, 0, 0)
 }
 
 #[cfg(not(unix))]
+fn empty_stamp() -> FileStamp {
+    (0, None)
+}
+
+#[cfg(unix)]
+fn metadata_stamp(m: &fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        m.len(),
+        m.ino(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn metadata_stamp(m: &fs::Metadata) -> FileStamp {
+    (m.len(), m.modified().ok())
+}
+
 fn path_stamp(path: &Path) -> FileStamp {
     fs::metadata(path)
-        .map(|m| (m.len(), m.modified().ok()))
-        .unwrap_or((0, None))
+        .map(|m| metadata_stamp(&m))
+        .unwrap_or_else(|_| empty_stamp())
+}
+
+fn entry_stamp(entry: &fs::DirEntry) -> FileStamp {
+    match entry.metadata() {
+        Ok(m) if !m.file_type().is_symlink() => metadata_stamp(&m),
+        _ => path_stamp(&entry.path()),
+    }
+}
+
+/// Decoded result for one `.cap` file on the shelf.
+enum CachedCap {
+    Ok { deed: Box<Deed>, digest: String },
+    Err(String),
+}
+
+struct CachedCapEntry {
+    stamp: FileStamp,
+    outcome: CachedCap,
+}
+
+/// Sorted snapshot of all live deeds and unreadable `.cap` files on the shelf.
+pub(crate) struct ShelfSnapshot {
+    pub(crate) served: Vec<Deed>,
+    pub(crate) digests: Vec<String>,
+    pub(crate) unreadable: Vec<Missing>,
+    pub(crate) by_id: std::collections::HashMap<String, usize>,
+}
+
+impl ShelfSnapshot {
+    fn from_entries(entries: &std::collections::HashMap<String, CachedCapEntry>) -> Self {
+        let mut pairs: Vec<(Deed, String)> = Vec::with_capacity(entries.len());
+        let mut unreadable: Vec<Missing> = Vec::new();
+        for (id, entry) in entries {
+            match &entry.outcome {
+                CachedCap::Ok { deed, digest } => {
+                    pairs.push(((**deed).clone(), digest.clone()));
+                }
+                CachedCap::Err(why) => {
+                    unreadable.push(Missing {
+                        id: id.clone(),
+                        why: why.clone(),
+                    });
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.id.as_str().cmp(b.0.id.as_str()));
+        unreadable.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut served = Vec::with_capacity(pairs.len());
+        let mut digests = Vec::with_capacity(pairs.len());
+        let mut by_id = std::collections::HashMap::with_capacity(pairs.len());
+        for (idx, (deed, digest)) in pairs.into_iter().enumerate() {
+            by_id.insert(deed.id.to_string(), idx);
+            served.push(deed);
+            digests.push(digest);
+        }
+        Self {
+            served,
+            digests,
+            unreadable,
+            by_id,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ShelfCache {
+    entries: std::collections::HashMap<String, CachedCapEntry>,
+    snapshot: Option<std::sync::Arc<ShelfSnapshot>>,
 }
 
 /// One reading of the log, and the stamp of the file it was read from.
@@ -345,6 +423,9 @@ pub struct FsStore {
     /// Reverse digest/product index kept between `resolve` lookups while the
     /// shelf and log stand still.
     digest_cache: DigestCache,
+    /// Per-file decoded deed cache and sorted shelf snapshot, incrementally
+    /// refreshed against each `.cap` file's metadata stamp.
+    shelf_cache: std::sync::Mutex<ShelfCache>,
 }
 
 impl FsStore {
@@ -373,6 +454,7 @@ impl FsStore {
             epoch: std::sync::atomic::AtomicU64::new(0),
             tree: std::sync::Mutex::new(None),
             digest_cache: std::sync::Mutex::new(None),
+            shelf_cache: std::sync::Mutex::new(ShelfCache::default()),
         })
     }
 
@@ -382,6 +464,43 @@ impl FsStore {
 
     pub(crate) fn invalidate_digest_cache(&self) {
         *self.digest_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.invalidate_shelf_cache();
+    }
+
+    pub(crate) fn invalidate_shelf_snapshot(&self) {
+        self.shelf_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot = None;
+    }
+
+    fn invalidate_shelf_cache(&self) {
+        let mut cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.clear();
+        cache.snapshot = None;
+    }
+
+    fn note_deed_created(&self, deed: &Deed) {
+        let stamp = path_stamp(&self.deed_path(&deed.id));
+        let digest = crate::digest::deed_digest(deed);
+        let mut cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.insert(
+            deed.id.to_string(),
+            CachedCapEntry {
+                stamp,
+                outcome: CachedCap::Ok {
+                    deed: Box::new(deed.clone()),
+                    digest,
+                },
+            },
+        );
+        cache.snapshot = None;
+    }
+
+    fn note_deed_deleted(&self, id: &DeedId) {
+        let mut cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.remove(id.as_str());
+        cache.snapshot = None;
     }
 
     pub(crate) fn cached_digest_index(&self) -> Result<std::sync::Arc<DigestIndex>> {
@@ -396,14 +515,16 @@ impl FsStore {
                 }
             }
         }
-        let (served, _) = self.read_deeds()?;
+        let snap = self.cached_shelf()?;
         let mut by_digest: std::collections::HashMap<String, Vec<DeedId>> =
-            std::collections::HashMap::with_capacity(served.len());
+            std::collections::HashMap::with_capacity(snap.served.len());
         let mut by_product: std::collections::HashMap<String, Vec<DeedId>> =
             std::collections::HashMap::new();
-        for deed in served {
-            let digest = crate::digest::deed_digest(&deed);
-            by_digest.entry(digest).or_default().push(deed.id.clone());
+        for (deed, digest) in snap.served.iter().zip(&snap.digests) {
+            by_digest
+                .entry(digest.clone())
+                .or_default()
+                .push(deed.id.clone());
             for path in &deed.paths {
                 if let Some(s) = path.to_str() {
                     if s.starts_with("sha256:") {
@@ -600,6 +721,8 @@ impl FsStore {
         let evidence = self.issue_evidence(&deed)?;
         let frame = wire::encode_response(&Response::Deed(deed.clone()))?;
         atomic_write(&self.deed_path(&deed.id), &frame)?;
+        self.note_deed_created(&deed);
+        self.bump_epoch();
         let eframe = wire::encode_response(&Response::Created {
             deed: deed.clone(),
             evidence: evidence.clone(),
@@ -634,6 +757,7 @@ impl FsStore {
             unix_time,
         };
         let path = self.log_path();
+        let created = !path.exists();
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -643,7 +767,11 @@ impl FsStore {
         // bytes: the log is held for the one write.
         lock_exclusive(&file)?;
         std::io::Write::write_all(&mut file, entry.line().as_bytes())
+            .and_then(|()| file.sync_data())
             .map_err(|e| Error::Io(e.to_string()))?;
+        if created {
+            sync_parent_dir(&path);
+        }
         self.bump_epoch();
         Ok(())
     }
@@ -797,9 +925,9 @@ impl FsStore {
         // A file that does not read is not served, so it is not unlogged.
         // One the log names is missing, from `get` below. One it does not
         // name stays visible here: `list` skips it.
-        let (served, skipped) = self.read_deeds()?;
+        let snap = self.cached_shelf()?;
         let mut unlogged: Vec<String> = Vec::new();
-        for deed in served {
+        for deed in &snap.served {
             let id = deed.id.to_string();
             if !logged.contains(&id) {
                 unlogged.push(id);
@@ -807,9 +935,9 @@ impl FsStore {
         }
         unlogged.sort();
         let mut unreadable = Vec::new();
-        for row in skipped {
+        for row in &snap.unreadable {
             if !logged.contains(&row.id) {
-                unreadable.push(row);
+                unreadable.push(row.clone());
             }
         }
         for entry in entries {
@@ -820,6 +948,16 @@ impl FsStore {
                 });
                 continue;
             };
+            if let Some(&idx) = snap.by_id.get(id.as_str()) {
+                let now = &snap.digests[idx];
+                if *now != entry.digest {
+                    out.push(Missing {
+                        id: entry.id.clone(),
+                        why: format!("logged as {}, serves as {now}", entry.digest),
+                    });
+                }
+                continue;
+            }
             match self.get(&id) {
                 Err(e) => out.push(Missing {
                     id: entry.id.clone(),
@@ -1020,6 +1158,23 @@ impl FsStore {
         Ok(served)
     }
 
+    /// Deeds [`Self::list`] would return that match `filter`, in accession order.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the shelf cannot be read, as [`Self::list`] does.
+    pub fn find(&self, filter: &crate::Filter) -> Result<Vec<Deed>> {
+        let snap = self.cached_shelf()?;
+        let needle = filter.needle_lower();
+        let needle_ref = needle.as_deref();
+        Ok(snap
+            .served
+            .iter()
+            .filter(|deed| filter.matches_lower(deed, needle_ref))
+            .cloned()
+            .collect())
+    }
+
     /// Deeds the shelf can read, and accessions whose `.cap` cannot.
     ///
     /// `list` returns only the deeds. One damaged file used to fail this
@@ -1029,56 +1184,97 @@ impl FsStore {
     /// `unreadable`. A name that is not an accession was never served, and
     /// this walk still skips it.
     fn read_deeds(&self) -> Result<(Vec<Deed>, Vec<Missing>)> {
+        let snap = self.cached_shelf()?;
+        Ok((snap.served.clone(), snap.unreadable.clone()))
+    }
+
+    pub(crate) fn cached_shelf(&self) -> Result<std::sync::Arc<ShelfSnapshot>> {
+        for _ in 0..3 {
+            if let Some(snap) = self.try_cached_shelf()? {
+                return Ok(snap);
+            }
+        }
+        self.read_shelf_uncached()
+    }
+
+    fn try_cached_shelf(&self) -> Result<Option<std::sync::Arc<ShelfSnapshot>>> {
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        let caps = self.scan_deeds_dir()?;
+        let misses = {
+            let mut cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let misses = find_shelf_misses(&cache, &caps);
+            if misses.is_empty() {
+                let unchanged = caps.len() == cache.entries.len();
+                if unchanged {
+                    if let Some(snap) = &cache.snapshot {
+                        return Ok(Some(std::sync::Arc::clone(snap)));
+                    }
+                }
+                if self.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+                    return Ok(None);
+                }
+                return Ok(Some(rebuild_shelf_snapshot(
+                    &mut cache,
+                    &caps,
+                    Vec::new(),
+                    !unchanged,
+                )));
+            }
+            misses
+        };
+
+        let mut decoded = Vec::with_capacity(misses.len());
+        for (id, stamp) in misses {
+            let path = self.deed_path(&id);
+            let outcome = decode_cap_file(&path, &id);
+            decoded.push((id.to_string(), CachedCapEntry { stamp, outcome }));
+        }
+
+        let mut cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return Ok(None);
+        }
+        Ok(Some(rebuild_shelf_snapshot(
+            &mut cache, &caps, decoded, true,
+        )))
+    }
+
+    fn read_shelf_uncached(&self) -> Result<std::sync::Arc<ShelfSnapshot>> {
+        let caps = self.scan_deeds_dir()?;
+        let mut entries = std::collections::HashMap::with_capacity(caps.len());
+        for (id, stamp) in caps {
+            let path = self.deed_path(&id);
+            let outcome = decode_cap_file(&path, &id);
+            entries.insert(id.to_string(), CachedCapEntry { stamp, outcome });
+        }
+        Ok(std::sync::Arc::new(ShelfSnapshot::from_entries(&entries)))
+    }
+
+    fn scan_deeds_dir(&self) -> Result<Vec<(DeedId, FileStamp)>> {
         let mut tombs = std::collections::HashSet::new();
-        let mut caps: Vec<(DeedId, PathBuf)> = Vec::new();
+        let mut caps: Vec<(DeedId, FileStamp)> = Vec::new();
         let entries = fs::read_dir(self.dir.join("deeds")).map_err(|e| Error::Io(e.to_string()))?;
         for entry in entries {
             let entry = entry.map_err(|e| Error::Io(e.to_string()))?;
-            let path = entry.path();
-            match path.extension().and_then(|s| s.to_str()) {
-                Some("tomb") => {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        tombs.insert(stem.to_string());
-                    }
-                }
-                Some("cap") => {
-                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    if let Ok(id) = DeedId::parse(stem) {
-                        caps.push((id, path));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut served = Vec::with_capacity(caps.len());
-        let mut unreadable = Vec::new();
-        for (id, path) in caps {
-            if tombs.contains(id.as_str()) {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
                 continue;
-            }
-            let decoded = fs::read(&path)
-                .map_err(|_| Error::NotFound(id.to_string()))
-                .and_then(|bytes| match wire::decode_response(&bytes)? {
-                    Response::Deed(d) => {
-                        if d.id != id {
-                            Err(Error::Decode(format!("accession {id} holds {}", d.id)))
-                        } else {
-                            Ok(d)
-                        }
-                    }
-                    _ => Err(Error::Decode("expected deed frame".into())),
-                });
-            match decoded {
-                Ok(deed) => served.push(deed),
-                Err(e) => unreadable.push(Missing {
-                    id: id.to_string(),
-                    why: e.to_string(),
-                }),
+            };
+            if let Some(stem) = name.strip_suffix(".tomb") {
+                if !stem.is_empty() {
+                    tombs.insert(stem.to_string());
+                }
+            } else if let Some(stem) = name.strip_suffix(".cap") {
+                if let Ok(id) = DeedId::parse(stem) {
+                    let stamp = entry_stamp(&entry);
+                    caps.push((id, stamp));
+                }
             }
         }
-        served.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-        unreadable.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok((served, unreadable))
+        if !tombs.is_empty() {
+            caps.retain(|(id, _)| !tombs.contains(id.as_str()));
+        }
+        Ok(caps)
     }
 
     pub fn delete(&mut self, id: &DeedId) -> Result<()> {
@@ -1089,6 +1285,7 @@ impl FsStore {
             return Err(Error::NotFound(id.to_string()));
         }
         atomic_write(&self.tomb_path(id), b"tomb")?;
+        self.note_deed_deleted(id);
         self.bump_epoch();
         Ok(())
     }
@@ -1145,10 +1342,20 @@ impl FsStore {
     }
 
     pub(crate) fn evidence_local(&self, deed: &Deed) -> Result<Evidence> {
+        let empty = std::collections::HashMap::new();
+        self.evidence_local_with_blobs(deed, &empty)
+    }
+
+    pub(crate) fn evidence_local_with_blobs(
+        &self,
+        deed: &Deed,
+        blobs: &std::collections::HashMap<&str, Result<()>>,
+    ) -> Result<Evidence> {
         let ev = self.load_evidence(&deed.id)?;
-        self.check_paths(deed)?;
-        self.check_signature(deed, &ev)?;
-        self.check_host(deed, &ev)?;
+        self.check_paths_with_blobs(deed, blobs)?;
+        let deed_bytes = wire::deed_bytes(deed);
+        self.check_signature_bytes(&deed_bytes, &ev)?;
+        self.check_host_bytes(&deed_bytes, &deed.id, &ev)?;
         if ev.deed_id != deed.id || ev.produced_by != deed.produced_by || ev.grants != deed.grants {
             return Err(Error::Evidence("record does not match deed".into()));
         }
@@ -1181,7 +1388,20 @@ impl FsStore {
         }
     }
 
-    fn check_paths(&self, deed: &Deed) -> Result<()> {
+    pub(crate) fn verify_blob(&self, hex: &str) -> Result<()> {
+        let dest = self.dir.join("bytes").join(hex);
+        let digest = sha256_file(&dest, |_| Error::Evidence(format!("path {hex} missing")))?;
+        if digest != hex {
+            return Err(Error::Evidence(format!("path sha256:{hex} does not match")));
+        }
+        Ok(())
+    }
+
+    fn check_paths_with_blobs(
+        &self,
+        deed: &Deed,
+        blobs: &std::collections::HashMap<&str, Result<()>>,
+    ) -> Result<()> {
         for path in &deed.paths {
             let Some(hex) = write_once_hex(path) else {
                 return Err(Error::Evidence(format!(
@@ -1189,19 +1409,19 @@ impl FsStore {
                     path.display()
                 )));
             };
-            let dest = self.dir.join("bytes").join(hex);
-            let digest = sha256_file(&dest, |_| Error::Evidence(format!("path {hex} missing")))?;
-            if digest != hex {
-                return Err(Error::Evidence(format!("path sha256:{hex} does not match")));
+            match blobs.get(hex) {
+                Some(Ok(())) => {}
+                Some(Err(err)) => return Err(err.clone()),
+                None => self.verify_blob(hex)?,
             }
         }
         Ok(())
     }
 
-    fn check_signature(&self, deed: &Deed, ev: &Evidence) -> Result<()> {
+    fn check_signature_bytes(&self, deed_bytes: &[u8], ev: &Evidence) -> Result<()> {
         let mut mac =
             HmacSha256::new_from_slice(&self.key).map_err(|e| Error::Io(e.to_string()))?;
-        mac.update(&wire::deed_bytes(deed));
+        mac.update(deed_bytes);
         mac.update(&ev.unix_time.to_le_bytes());
         mac.verify_slice(&ev.signature)
             .map_err(|_| Error::Evidence("keyed hash".into()))
@@ -1209,20 +1429,29 @@ impl FsStore {
 
     /// Check the attestation the store demands. A keyed hash never satisfies
     /// it: a verifier that can mint cannot attest.
-    fn check_host(&self, deed: &Deed, ev: &Evidence) -> Result<()> {
-        let path = crate::host::sidecar(&self.dir, &deed.id);
+    fn check_host_bytes(&self, deed_bytes: &[u8], id: &DeedId, ev: &Evidence) -> Result<()> {
+        let path = crate::host::sidecar(&self.dir, id);
         let sidecar = if path.exists() {
             Some(fs::read(&path).map_err(|e| Error::Io(e.to_string()))?)
         } else {
             None
         };
-        self.check_host_sidecar(deed, ev, sidecar.as_deref())
+        self.check_host_sidecar_bytes(deed_bytes, ev, sidecar.as_deref())
     }
 
-    /// [`Self::check_host`] over sidecar bytes in hand rather than on disk.
+    /// Check host attestation over sidecar bytes in hand rather than on disk.
     pub(crate) fn check_host_sidecar(
         &self,
         deed: &Deed,
+        ev: &Evidence,
+        sidecar: Option<&[u8]>,
+    ) -> Result<()> {
+        self.check_host_sidecar_bytes(&wire::deed_bytes(deed), ev, sidecar)
+    }
+
+    fn check_host_sidecar_bytes(
+        &self,
+        deed_bytes: &[u8],
         ev: &Evidence,
         sidecar: Option<&[u8]>,
     ) -> Result<()> {
@@ -1233,11 +1462,10 @@ impl FsStore {
                 Err(Error::Evidence("host sidecar".into()))
             };
         };
-        let deed_bytes = wire::deed_bytes(deed);
         match crate::host::read_sidecar(bytes) {
             Some(crate::host::Sidecar::Signature(signature)) => crate::host::verify_ed25519(
                 &self.policy.signers,
-                &deed_bytes,
+                deed_bytes,
                 ev.unix_time,
                 &signature,
             )
@@ -1254,7 +1482,7 @@ impl FsStore {
                     return Err(Error::Evidence("host attestation required".into()));
                 }
                 match &self.host_key {
-                    Some(key) => crate::host::verify(key, &deed_bytes, ev.unix_time, &mac),
+                    Some(key) => crate::host::verify(key, deed_bytes, ev.unix_time, &mac),
                     None => Ok(()),
                 }
             }
@@ -1398,7 +1626,84 @@ fn atomic_write_impl(dest: &Path, bytes: &[u8], sync: bool) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Io(e.to_string()));
     }
+    if sync {
+        sync_parent_dir(dest);
+    }
     Ok(())
+}
+
+/// Best-effort fsync of `path`'s parent directory so a newly linked or renamed
+/// directory entry survives a crash.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(handle) = fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
+fn find_shelf_misses(cache: &ShelfCache, caps: &[(DeedId, FileStamp)]) -> Vec<(DeedId, FileStamp)> {
+    let mut misses = Vec::new();
+    for (id, stamp) in caps {
+        match cache.entries.get(id.as_str()) {
+            Some(entry) if entry.stamp == *stamp => {}
+            _ => misses.push((id.clone(), *stamp)),
+        }
+    }
+    misses
+}
+
+fn rebuild_shelf_snapshot(
+    cache: &mut ShelfCache,
+    caps: &[(DeedId, FileStamp)],
+    decoded: Vec<(String, CachedCapEntry)>,
+    prune: bool,
+) -> std::sync::Arc<ShelfSnapshot> {
+    if prune {
+        let live: std::collections::HashSet<&str> =
+            caps.iter().map(|(id, _)| id.as_str()).collect();
+        cache.entries.retain(|k, _| live.contains(k.as_str()));
+    }
+    for (id, entry) in decoded {
+        cache.entries.insert(id, entry);
+    }
+    let snap = std::sync::Arc::new(ShelfSnapshot::from_entries(&cache.entries));
+    cache.snapshot = Some(std::sync::Arc::clone(&snap));
+    snap
+}
+
+fn decode_cap_file(path: &Path, id: &DeedId) -> CachedCap {
+    let decoded = fs::read(path)
+        .map_err(|_| Error::NotFound(id.to_string()))
+        .and_then(|bytes| match wire::decode_response(&bytes)? {
+            Response::Deed(d) => {
+                if d.id != *id {
+                    Err(Error::Decode(format!("accession {id} holds {}", d.id)))
+                } else {
+                    Ok(d)
+                }
+            }
+            _ => Err(Error::Decode("expected deed frame".into())),
+        });
+    match decoded {
+        Ok(deed) => {
+            let digest = crate::digest::deed_digest(&deed);
+            CachedCap::Ok {
+                deed: Box::new(deed),
+                digest,
+            }
+        }
+        Err(e) => CachedCap::Err(e.to_string()),
+    }
 }
 
 /// The store's writer key. An existing 32-byte file is kept. A missing file
@@ -1589,20 +1894,64 @@ pub fn is_write_once_addr(path: impl AsRef<Path>) -> bool {
     write_once_hex(path.as_ref()).is_some()
 }
 
-/// An advisory exclusive lock on `file`, released when the handle closes.
+const DEFAULT_LOG_LOCK_TIMEOUT_MS: u64 = 10_000;
+const LOG_LOCK_INITIAL_BACKOFF_MS: u64 = 1;
+const LOG_LOCK_MAX_BACKOFF_MS: u64 = 25;
+
+fn log_lock_timeout() -> std::time::Duration {
+    let ms = std::env::var("DEEDAR_LOG_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOG_LOCK_TIMEOUT_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+fn log_lock_timeout_err(timeout: std::time::Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "timed out waiting for exclusive log lock after {}ms",
+            timeout.as_millis()
+        ),
+    )
+}
+
+/// An advisory exclusive lock on `file`, acquired via bounded `LOCK_NB`
+/// retries with exponential backoff and released when the handle closes.
 fn lock_exclusive(file: &fs::File) -> Result<()> {
+    lock_exclusive_io(file, log_lock_timeout()).map_err(|e| Error::Io(e.to_string()))
+}
+
+fn lock_exclusive_io(file: &fs::File, timeout: std::time::Duration) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let max_backoff = Duration::from_millis(LOG_LOCK_MAX_BACKOFF_MS);
+    let mut backoff = Duration::from_millis(LOG_LOCK_INITIAL_BACKOFF_MS);
     loop {
         // SAFETY: flock on a descriptor the caller owns for the write that follows.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
+        let elapsed = start.elapsed();
         if err.kind() == std::io::ErrorKind::Interrupted {
+            if elapsed >= timeout {
+                return Err(log_lock_timeout_err(timeout));
+            }
             continue;
         }
-        return Err(Error::Io(err.to_string()));
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
+        if elapsed >= timeout {
+            return Err(log_lock_timeout_err(timeout));
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        std::thread::sleep(backoff.min(remaining));
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
 
@@ -1782,5 +2131,91 @@ mod tests {
             assert_eq!(tree.consistency_proof(0), None);
             assert_eq!(tree.consistency_proof(n + 1), None);
         }
+    }
+
+    #[test]
+    fn shelf_cache_tracks_create_delete_and_external_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = super::FsStore::open(dir.path()).expect("open");
+        assert!(store.list().expect("empty list").is_empty());
+
+        for id in ["deed-quote-a", "deed-quote-b"] {
+            store
+                .create(crate::CreateRequest {
+                    id: Some(deed::DeedId::parse(id).expect("id")),
+                    name: id.into(),
+                    sources: Vec::new(),
+                    agent_id: "cache-test".into(),
+                    activity_id: None,
+                    grants: Vec::new(),
+                    body: deed::Body::Quote {
+                        edition: "ed".into(),
+                        start: 0,
+                        end: 4,
+                        excerpt: "word".into(),
+                        urls: vec!["https://example.invalid/a".into()],
+                    },
+                    supersedes: None,
+                })
+                .expect("create");
+        }
+
+        let listed: Vec<String> = store
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|d| d.id.to_string())
+            .collect();
+        assert_eq!(listed, ["deed-quote-a", "deed-quote-b"]);
+
+        let filtered = store
+            .find(&crate::Filter {
+                kind: Some(deed::Kind::Quote),
+                agent: Some("cache-test".into()),
+                text: Some("QUOTE-B".into()),
+            })
+            .expect("find");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id.as_str(), "deed-quote-b");
+
+        // External in-place overwrite must invalidate that entry on next scan.
+        std::fs::write(dir.path().join("deeds").join("deed-quote-a.cap"), b"junk")
+            .expect("overwrite");
+        let (served, unreadable) = store.read_deeds().expect("read_deeds");
+        assert_eq!(
+            served.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["deed-quote-b"]
+        );
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].id, "deed-quote-a");
+
+        store
+            .delete(&deed::DeedId::parse("deed-quote-b").expect("id"))
+            .expect("delete");
+        assert!(store.list().expect("list after delete").is_empty());
+    }
+
+    #[test]
+    fn log_lock_times_out_when_already_held_exclusively() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open holder");
+        let contender = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open contender");
+
+        super::lock_exclusive_io(&holder, Duration::from_secs(1)).expect("holder acquires lock");
+        let err = super::lock_exclusive_io(&contender, Duration::from_millis(20))
+            .expect_err("contender must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(holder);
+        super::lock_exclusive_io(&contender, Duration::from_millis(100))
+            .expect("contender acquires lock after release");
     }
 }

@@ -190,6 +190,7 @@ impl FsStore {
             atomic_write(path, bytes)?;
         }
         if !plan.files.is_empty() {
+            self.invalidate_shelf_snapshot();
             self.bump_epoch();
         }
         // The log goes last, as it does for a create: an entry never names a
