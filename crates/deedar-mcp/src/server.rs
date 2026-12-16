@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rmcp::{
     handler::server::wrapper::Json, handler::server::wrapper::Parameters,
@@ -26,8 +27,7 @@ const TEXT: &str = "text/plain";
 /// MCP protocol 2026-07-28 requires the caching fields on every cacheable result.
 const RESOURCE_TTL_MS: u64 = 0;
 
-#[derive(Clone)]
-pub struct DeedarServer {
+struct ServerInner {
     url: String,
     /// Set when `url` is the seat store, not a store `DEEDAR_URL` named.
     ///
@@ -35,6 +35,55 @@ pub struct DeedarServer {
     /// store is one fixed path. A write creates it. A read that finds it
     /// missing returns the command line's hint and creates nothing.
     seat: Option<PathBuf>,
+    /// Persistent store client shared across tool calls so `FsStore`'s
+    /// internal caches survive across requests. Opened lazily on first access.
+    client: Mutex<Option<Arc<Client>>>,
+}
+
+impl ServerInner {
+    /// Open the store this server was pointed at, reusing the persistent
+    /// client once opened.
+    ///
+    /// A write of a seat store that is not there yet creates it and returns
+    /// the line the command line prints on stderr. A read of that missing
+    /// store is the command line's error and creates nothing. A file already
+    /// at the path is that same error: it is not a directory to create.
+    fn open(&self, access: Access) -> Result<(Arc<Client>, Option<String>), McpError> {
+        let mut held = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = held.as_ref() {
+            if self.seat.as_deref().is_none_or(Path::is_dir) {
+                return Ok((Arc::clone(existing), None));
+            }
+            *held = None;
+        }
+        let create = match &self.seat {
+            Some(dir) if !dir.is_dir() => {
+                if matches!(access, Access::Write) && !dir.exists() {
+                    Some(dir.clone())
+                } else {
+                    return Err(missing_seat(dir));
+                }
+            }
+            _ => None,
+        };
+        let client = Arc::new(Client::open(&self.url).map_err(bad)?);
+        let created = create.map(|dir| {
+            let line = format!("deedar: created the store at {}", dir.display());
+            // The command line prints this on stderr, off the deed text.
+            // A pipe does not flush on a newline, so a reader of that pipe
+            // would otherwise see the line only after the process exits.
+            eprintln!("{line}");
+            let _ = std::io::stderr().flush();
+            line
+        });
+        *held = Some(Arc::clone(&client));
+        Ok((client, created))
+    }
+}
+
+#[derive(Clone)]
+pub struct DeedarServer {
+    inner: Arc<ServerInner>,
 }
 
 /// Whether the tool writes the store.
@@ -165,10 +214,10 @@ fn row(deed: &deed::Deed) -> DeedRow {
     }
 }
 
-fn rows_for(client: &mut Client, ids: &[deed::DeedId]) -> Result<Vec<DeedRow>, McpError> {
+fn rows_for(store: &deedar::FsStore, ids: &[deed::DeedId]) -> Result<Vec<DeedRow>, McpError> {
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        out.push(row(&client.get(id).map_err(bad)?));
+        out.push(row(&store.get(id).map_err(bad)?));
     }
     Ok(out)
 }
@@ -203,7 +252,7 @@ fn bad(e: impl std::fmt::Display) -> McpError {
 /// still that caller's miss, with the store's own line. Every other error
 /// is the store's fault.
 fn tool_failure(
-    client: &mut Client,
+    store: &deedar::FsStore,
     raw: &str,
     asked: Option<&deed::DeedId>,
     err: deed::Error,
@@ -216,7 +265,7 @@ fn tool_failure(
         _ => false,
     };
     if about_argument {
-        return match deedar::explain_accession(client, raw, "deedar_list", "deedar_get") {
+        return match deedar::explain_accession_in(store, raw, "deedar_list", "deedar_get") {
             Ok(text) => McpError::invalid_params(text, None),
             Err(failed) => bad(failed),
         };
@@ -228,14 +277,13 @@ fn tool_failure(
     }
 }
 
-fn resolve_arg(client: &mut Client, raw: &str) -> Result<deed::DeedId, McpError> {
-    match client.resolve(raw) {
+fn resolve_arg(store: &deedar::FsStore, raw: &str) -> Result<deed::DeedId, McpError> {
+    match deedar::resolve(store, raw) {
         Ok(id) => Ok(id),
-        Err(e) => Err(tool_failure(client, raw, None, e)),
+        Err(e) => Err(tool_failure(store, raw, None, e)),
     }
 }
 
-#[tool_router]
 impl DeedarServer {
     /// Open on the store `DEEDAR_URL` names, else the seat's own store, as
     /// the command line does. An empty `DEEDAR_URL` is unset.
@@ -248,14 +296,23 @@ impl DeedarServer {
     /// Fails when no store is configured and none can be guessed.
     pub fn from_env() -> anyhow::Result<Self> {
         if let Some(url) = std::env::var("DEEDAR_URL").ok().filter(|u| !u.is_empty()) {
-            return Ok(Self { url, seat: None });
+            return Ok(Self {
+                inner: Arc::new(ServerInner {
+                    url,
+                    seat: None,
+                    client: Mutex::new(None),
+                }),
+            });
         }
         let dir = deedar::default_store().ok_or_else(|| {
             anyhow::anyhow!("DEEDAR_URL is unset and so are XDG_DATA_HOME and HOME")
         })?;
         Ok(Self {
-            url: format!("file://{}", dir.display()),
-            seat: Some(dir),
+            inner: Arc::new(ServerInner {
+                url: format!("file://{}", dir.display()),
+                seat: Some(dir),
+                client: Mutex::new(None),
+            }),
         })
     }
 
@@ -264,41 +321,29 @@ impl DeedarServer {
     #[must_use]
     pub fn at(url: impl Into<String>) -> Self {
         Self {
-            url: url.into(),
-            seat: None,
+            inner: Arc::new(ServerInner {
+                url: url.into(),
+                seat: None,
+                client: Mutex::new(None),
+            }),
         }
     }
 
-    /// Open the store this server was pointed at.
-    ///
-    /// A write of a seat store that is not there yet creates it and returns
-    /// the line the command line prints on stderr. A read of that missing
-    /// store is the command line's error and creates nothing. A file already
-    /// at the path is that same error: it is not a directory to create.
-    fn open(&self, access: Access) -> Result<(Client, Option<String>), McpError> {
-        let create = match &self.seat {
-            Some(dir) if !dir.is_dir() => {
-                if matches!(access, Access::Write) && !dir.exists() {
-                    Some(dir.clone())
-                } else {
-                    return Err(missing_seat(dir));
-                }
-            }
-            _ => None,
-        };
-        let client = Client::open(&self.url).map_err(bad)?;
-        let created = create.map(|dir| {
-            let line = format!("deedar: created the store at {}", dir.display());
-            // The command line prints this on stderr, off the deed text.
-            // A pipe does not flush on a newline, so a reader of that pipe
-            // would otherwise see the line only after the process exits.
-            eprintln!("{line}");
-            let _ = std::io::stderr().flush();
-            line
-        });
-        Ok((client, created))
+    /// Run blocking filesystem and cryptographic work off Tokio's async workers.
+    async fn run_blocking<T, F>(&self, f: F) -> Result<T, McpError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<ServerInner>) -> Result<T, McpError> + Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || f(inner))
+            .await
+            .map_err(|e| McpError::internal_error(format!("blocking task failed: {e}"), None))?
     }
+}
 
+#[tool_router]
+impl DeedarServer {
     #[tool(
         description = "One deed by accession, or by a `sha256:` of the deed or of one of its product paths. A deed is frozen: what this returns for an accession does not change.",
         annotations(title = "Read a deed", read_only_hint = true, open_world_hint = false)
@@ -307,13 +352,19 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<Json<DeedRow>, McpError> {
-        let (mut client, _) = self.open(Access::Read)?;
-        let id = resolve_arg(&mut client, &args.id)?;
-        let deed = match client.get(&id) {
-            Ok(deed) => deed,
-            Err(e) => return Err(tool_failure(&mut client, &args.id, Some(&id), e)),
-        };
-        Ok(Json(row(&deed)))
+        let out = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let store = client.store();
+                let id = resolve_arg(store, &args.id)?;
+                let deed = match store.get(&id) {
+                    Ok(deed) => deed,
+                    Err(e) => return Err(tool_failure(store, &args.id, Some(&id), e)),
+                };
+                Ok(row(&deed))
+            })
+            .await?;
+        Ok(Json(out))
     }
 
     #[tool(
@@ -324,19 +375,25 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<ListArgs>,
     ) -> Result<Json<Vec<DeedRow>>, McpError> {
-        let (mut client, _) = self.open(Access::Read)?;
-        let kind = match args.kind.as_deref() {
-            Some(raw) => Some(deed::Kind::parse(raw).map_err(bad)?),
-            None => None,
-        };
-        let rows = client
-            .find(&deedar::Filter {
-                kind,
-                agent: args.agent,
-                text: args.text,
+        let rows = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let kind = match args.kind.as_deref() {
+                    Some(raw) => Some(deed::Kind::parse(raw).map_err(bad)?),
+                    None => None,
+                };
+                let rows = client
+                    .store()
+                    .find(&deedar::Filter {
+                        kind,
+                        agent: args.agent,
+                        text: args.text,
+                    })
+                    .map_err(bad)?;
+                Ok(rows.iter().map(row).collect())
             })
-            .map_err(bad)?;
-        Ok(Json(rows.iter().map(row).collect()))
+            .await?;
+        Ok(Json(rows))
     }
 
     #[tool(
@@ -351,13 +408,19 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<Json<Vec<DeedRow>>, McpError> {
-        let (mut client, _) = self.open(Access::Read)?;
-        let id = resolve_arg(&mut client, &args.id)?;
-        let rows = match client.trail(&id) {
-            Ok(rows) => rows,
-            Err(e) => return Err(tool_failure(&mut client, &args.id, Some(&id), e)),
-        };
-        Ok(Json(rows.iter().map(row).collect()))
+        let rows = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let store = client.store();
+                let id = resolve_arg(store, &args.id)?;
+                let rows = match store.trail(&id) {
+                    Ok(rows) => rows,
+                    Err(e) => return Err(tool_failure(store, &args.id, Some(&id), e)),
+                };
+                Ok(rows.iter().map(row).collect())
+            })
+            .await?;
+        Ok(Json(rows))
     }
 
     #[tool(
@@ -372,25 +435,31 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<Json<CurrentResult>, McpError> {
-        let (mut client, _) = self.open(Access::Read)?;
-        let id = resolve_arg(&mut client, &args.id)?;
-        let answer = match client.current_walk(&id).map_err(bad)? {
-            Walk::Tip(tip) => {
-                let deed = match client.get(&tip) {
-                    Ok(deed) => deed,
-                    Err(e) => return Err(tool_failure(&mut client, &args.id, Some(&id), e)),
+        let answer = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let store = client.store();
+                let id = resolve_arg(store, &args.id)?;
+                let answer = match client.current_walk(&id).map_err(bad)? {
+                    Walk::Tip(tip) => {
+                        let deed = match store.get(&tip) {
+                            Ok(deed) => deed,
+                            Err(e) => return Err(tool_failure(store, &args.id, Some(&id), e)),
+                        };
+                        CurrentResult::One(row(&deed))
+                    }
+                    Walk::Fork(ids) => CurrentResult::Many(CurrentTips {
+                        deeds: rows_for(store, &ids)?,
+                        note: CurrentNote::Fork,
+                    }),
+                    Walk::Cycle(ids) => CurrentResult::Many(CurrentTips {
+                        deeds: rows_for(store, &ids)?,
+                        note: CurrentNote::Cycle,
+                    }),
                 };
-                CurrentResult::One(row(&deed))
-            }
-            Walk::Fork(ids) => CurrentResult::Many(CurrentTips {
-                deeds: rows_for(&mut client, &ids)?,
-                note: CurrentNote::Fork,
-            }),
-            Walk::Cycle(ids) => CurrentResult::Many(CurrentTips {
-                deeds: rows_for(&mut client, &ids)?,
-                note: CurrentNote::Cycle,
-            }),
-        };
+                Ok(answer)
+            })
+            .await?;
         Ok(Json(answer))
     }
 
@@ -406,19 +475,25 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<IdArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let (mut client, _) = self.open(Access::Read)?;
-        let id = resolve_arg(&mut client, &args.id)?;
-        let ev = match client.evidence(&id) {
-            Ok(ev) => ev,
-            Err(e) => return Err(tool_failure(&mut client, &args.id, Some(&id), e)),
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "id={} producedBy={} {} time={}\n",
-            ev.deed_id,
-            ev.produced_by.agent_id,
-            ev.produced_by.activity_id.as_deref().unwrap_or("-"),
-            ev.unix_time
-        ))]))
+        let text = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let store = client.store();
+                let id = resolve_arg(store, &args.id)?;
+                let ev = match store.evidence(&id) {
+                    Ok(ev) => ev,
+                    Err(e) => return Err(tool_failure(store, &args.id, Some(&id), e)),
+                };
+                Ok(format!(
+                    "id={} producedBy={} {} time={}\n",
+                    ev.deed_id,
+                    ev.produced_by.agent_id,
+                    ev.produced_by.activity_id.as_deref().unwrap_or("-"),
+                    ev.unix_time
+                ))
+            })
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
@@ -426,12 +501,17 @@ impl DeedarServer {
         annotations(title = "The log head", read_only_hint = true, open_world_hint = false)
     )]
     async fn deedar_log_head(&self) -> Result<Json<HeadRow>, McpError> {
-        let (client, _) = self.open(Access::Read)?;
-        let head = client.log_head().map_err(bad)?;
-        Ok(Json(HeadRow {
-            size: head.size,
-            root: head.root,
-        }))
+        let head = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let head = client.log_head().map_err(bad)?;
+                Ok(HeadRow {
+                    size: head.size,
+                    root: head.root,
+                })
+            })
+            .await?;
+        Ok(Json(head))
     }
 
     #[tool(
@@ -443,19 +523,24 @@ impl DeedarServer {
         )
     )]
     async fn deedar_log_audit(&self) -> Result<Json<AuditRow>, McpError> {
-        let (client, _) = self.open(Access::Read)?;
-        let audit = client.log_audit().map_err(bad)?;
-        Ok(Json(AuditRow {
-            clean: audit.is_clean(),
-            logged: audit.logged,
-            missing: audit
-                .missing
-                .iter()
-                .map(|m| format!("{}: {}", m.id, m.why))
-                .collect(),
-            unlogged: audit.unlogged.clone(),
-            backfill_settles_it: audit.backfill_settles_it(),
-        }))
+        let row = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let audit = client.log_audit().map_err(bad)?;
+                Ok(AuditRow {
+                    clean: audit.is_clean(),
+                    logged: audit.logged,
+                    missing: audit
+                        .missing
+                        .iter()
+                        .map(|m| format!("{}: {}", m.id, m.why))
+                        .collect(),
+                    unlogged: audit.unlogged.clone(),
+                    backfill_settles_it: audit.backfill_settles_it(),
+                })
+            })
+            .await?;
+        Ok(Json(row))
     }
 
     #[tool(
@@ -472,42 +557,48 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<ExportArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let (mut client, created) = self.open(Access::Write)?;
-        let into = PathBuf::from(&args.into);
-        // Resolve first, then read the log once for the whole handover; see
-        // the command line's export for why the order is the order.
-        let resolved: Vec<(String, deed::Result<deed::DeedId>)> = args
-            .accessions
-            .iter()
-            .map(|raw| (raw.clone(), client.resolve(raw)))
-            .collect();
-        let exporter = client
-            .exporter()
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let mut wrote = 0usize;
-        let mut refused = Vec::new();
-        for (raw, id) in resolved {
-            match id.and_then(|id| exporter.export(&id, &into)) {
-                Ok(files) => wrote += files.len(),
-                Err(e) => refused.push(format!("{raw}: {e}")),
-            }
-        }
-        if refused.is_empty() {
-            let mut text = String::new();
-            if let Some(line) = created {
-                // The same line is on stderr. The tool result is what a seat
-                // reads back, so the line is here too.
-                text.push_str(&line);
-                text.push('\n');
-            }
-            text.push_str(&format!(
-                "exported {} deeds, {wrote} files\n",
-                args.accessions.len()
-            ));
-            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
-        }
-        // Asked for and not supplied is the caller's problem to know about.
-        Err(McpError::internal_error(refused.join("\n"), None))
+        let text = self
+            .run_blocking(move |inner| {
+                let (client, created) = inner.open(Access::Write)?;
+                let store = client.store();
+                let into = PathBuf::from(&args.into);
+                // Resolve first, then read the log once for the whole handover; see
+                // the command line's export for why the order is the order.
+                let resolved: Vec<(String, deed::Result<deed::DeedId>)> = args
+                    .accessions
+                    .iter()
+                    .map(|raw| (raw.clone(), deedar::resolve(store, raw)))
+                    .collect();
+                let exporter = client
+                    .exporter()
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let mut wrote = 0usize;
+                let mut refused = Vec::new();
+                for (raw, id) in resolved {
+                    match id.and_then(|id| exporter.export(&id, &into)) {
+                        Ok(files) => wrote += files.len(),
+                        Err(e) => refused.push(format!("{raw}: {e}")),
+                    }
+                }
+                if refused.is_empty() {
+                    let mut text = String::new();
+                    if let Some(line) = created {
+                        // The same line is on stderr. The tool result is what a seat
+                        // reads back, so the line is here too.
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                    text.push_str(&format!(
+                        "exported {} deeds, {wrote} files\n",
+                        args.accessions.len()
+                    ));
+                    return Ok(text);
+                }
+                // Asked for and not supplied is the caller's problem to know about.
+                Err(McpError::internal_error(refused.join("\n"), None))
+            })
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
@@ -522,49 +613,55 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<CheckArgs>,
     ) -> Result<Json<HandoverRow>, McpError> {
-        let mut bridge_opt = None;
-        if let Some(path) = &args.since {
-            let text = std::fs::read_to_string(path)
-                .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
-            let bridge = deedar::Bridge::parse(&text)
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-            bridge_opt = Some(bridge);
-        }
-        // The reader's signer list, from their own store's layout. A surface
-        // that checked against no list would report the weaker of the two
-        // answers as though it were the stronger.
-        let accept = deedar::store_dir(&self.url)
-            .ok()
-            .and_then(|dir| deedar::Policy::read(&dir).ok())
-            .map(|policy| policy.signers)
-            .unwrap_or_default();
-        let done = deedar::check_handover(&PathBuf::from(&args.dir), &accept)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let mut bridged_from = None;
-        if let Some(bridge) = &bridge_opt {
-            // A bag whose deeds check out against a head different from the
-            // bridge's target (or carrying no head at all) is a refusal, not
-            // an accepted handover.
-            let now = done.head.as_ref().ok_or_else(|| {
-                McpError::internal_error(
-                    "no deeds travelled with this satchel, so there is no head to compare",
-                    None,
-                )
-            })?;
-            deedar::check_since(&bridge.from, Some(bridge), now)
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            bridged_from = Some(bridge.from.size);
-        }
-        Ok(Json(HandoverRow {
-            proven: done.proven,
-            head: done.head.map(|head| HeadRow {
-                size: head.size,
-                root: head.root,
-            }),
-            head_signer: done.head_signer.map(|signer| deedar::log::hex(&signer)),
-            head_accepted: done.head_accepted,
-            bridged_from,
-        }))
+        let row = self
+            .run_blocking(move |inner| {
+                let mut bridge_opt = None;
+                if let Some(path) = &args.since {
+                    let text = std::fs::read_to_string(path).map_err(|_| {
+                        McpError::invalid_params(format!("no bridge at {path}"), None)
+                    })?;
+                    let bridge = deedar::Bridge::parse(&text)
+                        .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                    bridge_opt = Some(bridge);
+                }
+                // The reader's signer list, from their own store's layout. A surface
+                // that checked against no list would report the weaker of the two
+                // answers as though it were the stronger.
+                let accept = deedar::store_dir(&inner.url)
+                    .ok()
+                    .and_then(|dir| deedar::Policy::read(&dir).ok())
+                    .map(|policy| policy.signers)
+                    .unwrap_or_default();
+                let done = deedar::check_handover(&PathBuf::from(&args.dir), &accept)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let mut bridged_from = None;
+                if let Some(bridge) = &bridge_opt {
+                    // A bag whose deeds check out against a head different from the
+                    // bridge's target (or carrying no head at all) is a refusal, not
+                    // an accepted handover.
+                    let now = done.head.as_ref().ok_or_else(|| {
+                        McpError::internal_error(
+                            "no deeds travelled with this satchel, so there is no head to compare",
+                            None,
+                        )
+                    })?;
+                    deedar::check_since(&bridge.from, Some(bridge), now)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    bridged_from = Some(bridge.from.size);
+                }
+                Ok(HandoverRow {
+                    proven: done.proven,
+                    head: done.head.map(|head| HeadRow {
+                        size: head.size,
+                        root: head.root,
+                    }),
+                    head_signer: done.head_signer.map(|signer| deedar::log::hex(&signer)),
+                    head_accepted: done.head_accepted,
+                    bridged_from,
+                })
+            })
+            .await?;
+        Ok(Json(row))
     }
 
     #[tool(
@@ -579,13 +676,16 @@ impl DeedarServer {
         &self,
         Parameters(args): Parameters<BridgeArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let (client, _) = self.open(Access::Read)?;
-        let bridge = client
-            .bridge(args.from)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            bridge.render(),
-        )]))
+        let text = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let bridge = client
+                    .bridge(args.from)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                Ok(bridge.render())
+            })
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 }
 
@@ -638,15 +738,20 @@ impl ServerHandler for DeedarServer {
             .filter(|rest| !rest.is_empty())
             .ok_or_else(|| {
                 McpError::resource_not_found(format!("not a {SCHEME} uri: {uri}"), None)
-            })?;
-        let (mut client, _) = self.open(Access::Read)?;
-        let id = client
-            .resolve(accession)
-            .map_err(|e| McpError::resource_not_found(format!("{e}"), None))?;
-        let deed = client
-            .get(&id)
-            .map_err(|e| McpError::resource_not_found(format!("{e}"), None))?;
-        let text = serde_json::to_string_pretty(&row(&deed)).map_err(bad)?;
+            })?
+            .to_string();
+        let text = self
+            .run_blocking(move |inner| {
+                let (client, _) = inner.open(Access::Read)?;
+                let store = client.store();
+                let id = deedar::resolve(store, &accession)
+                    .map_err(|e| McpError::resource_not_found(format!("{e}"), None))?;
+                let deed = store
+                    .get(&id)
+                    .map_err(|e| McpError::resource_not_found(format!("{e}"), None))?;
+                serde_json::to_string_pretty(&row(&deed)).map_err(bad)
+            })
+            .await?;
         Ok(
             ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
                 uri,
@@ -849,5 +954,51 @@ mod tests {
         assert_eq!(ok.0.bridged_from, Some(1));
 
         let _ = std::fs::remove_dir_all(&bag_dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_client_is_reused_across_calls_and_clones() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Client>();
+        assert_send_sync::<deedar::FsStore>();
+
+        let url = store();
+        quote(&url, "deed-quote-first", "first quote");
+        let server = DeedarServer::at(&url);
+        let clone = server.clone();
+
+        let (first_client, _) = server.inner.open(Access::Read).expect("open first");
+        let (second_client, _) = clone.inner.open(Access::Read).expect("open clone");
+        assert!(Arc::ptr_eq(&first_client, &second_client));
+
+        let (got, listed, head, audit) = tokio::join!(
+            server.deedar_get(Parameters(IdArgs {
+                id: "deed-quote-first".into(),
+            })),
+            clone.deedar_list(Parameters(ListArgs {
+                kind: None,
+                agent: None,
+                text: None,
+            })),
+            server.deedar_log_head(),
+            clone.deedar_log_audit(),
+        );
+        assert_eq!(got.expect("get").0.id, "deed-quote-first");
+        assert_eq!(listed.expect("list").0.len(), 1);
+        assert_eq!(head.expect("head").0.size, 1);
+        assert!(audit.expect("audit").0.clean);
+
+        // An external write after the client was cached is visible on the next read.
+        quote(&url, "deed-quote-second", "second quote");
+        let after = clone
+            .deedar_list(Parameters(ListArgs {
+                kind: None,
+                agent: None,
+                text: None,
+            }))
+            .await
+            .expect("list after external create");
+        let ids: Vec<&str> = after.0.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["deed-quote-first", "deed-quote-second"]);
     }
 }
