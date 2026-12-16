@@ -6,7 +6,7 @@
 
 use deed::Result;
 
-use crate::Client;
+use crate::{Client, FsStore};
 
 /// Accessions an ambiguous-prefix line prints.
 ///
@@ -28,13 +28,22 @@ pub const PREFIX_CANDIDATES_SHOWN: usize = 8;
 ///
 /// Fails when the store cannot be listed.
 pub fn prefix_matches(client: &mut Client, raw: &str) -> Result<(Vec<String>, bool)> {
+    prefix_matches_in(client.store(), raw)
+}
+
+/// Same as [`prefix_matches`], operating directly on a shared [`FsStore`].
+///
+/// # Errors
+///
+/// Fails when the store cannot be listed.
+pub fn prefix_matches_in(store: &FsStore, raw: &str) -> Result<(Vec<String>, bool)> {
+    let snap = store.cached_shelf()?;
     let mut ids = Vec::new();
     let mut proper_prefix = false;
-    for deed in client.list()? {
-        let id = deed.id.to_string();
-        let digest = crate::deed_digest(&deed);
-        let mut hit = starts_with(&id, raw) || starts_with(&digest, raw);
-        let mut extends = extends_prefix(&id, raw) || extends_prefix(&digest, raw);
+    for (deed, digest) in snap.served.iter().zip(&snap.digests) {
+        let id = deed.id.as_str();
+        let mut hit = starts_with(id, raw) || starts_with(digest, raw);
+        let mut extends = extends_prefix(id, raw) || extends_prefix(digest, raw);
         for path in &deed.paths {
             let Some(text) = path.to_str() else {
                 continue;
@@ -44,7 +53,7 @@ pub fn prefix_matches(client: &mut Client, raw: &str) -> Result<(Vec<String>, bo
         }
         if hit {
             proper_prefix |= extends;
-            ids.push(id);
+            ids.push(id.to_string());
         }
     }
     // Accessions are ASCII, so this char order is byte order, and it is the
@@ -70,7 +79,21 @@ pub fn explain_accession(
     next_list: &str,
     next_get: &str,
 ) -> Result<String> {
-    let (ids, proper_prefix) = prefix_matches(client, raw)?;
+    explain_accession_in(client.store(), raw, next_list, next_get)
+}
+
+/// Same as [`explain_accession`], operating directly on a shared [`FsStore`].
+///
+/// # Errors
+///
+/// Fails when the store cannot be listed.
+pub fn explain_accession_in(
+    store: &FsStore,
+    raw: &str,
+    next_list: &str,
+    next_get: &str,
+) -> Result<String> {
+    let (ids, proper_prefix) = prefix_matches_in(store, raw)?;
     let line = match ids.as_slice() {
         [] => format!("unknown accession {raw}; `{next_list}`"),
         [only] if proper_prefix => {

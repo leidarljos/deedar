@@ -45,7 +45,10 @@ pub use fs::{Audit, Exporter, Missing};
 pub use import::{Imported, UnsignedHead};
 pub use lineage::{LineageEdge, LineageGraph, LineageNode};
 pub use log::{Entry as LogEntry, Head as LogHead};
-pub use lookup::{explain_accession, prefix_matches, PREFIX_CANDIDATES_SHOWN};
+pub use lookup::{
+    explain_accession, explain_accession_in, prefix_matches, prefix_matches_in,
+    PREFIX_CANDIDATES_SHOWN,
+};
 pub use receipt::{
     check_handover, check_since, kept_head, sign_head, Bridge, Handover, Receipt, SignedHead,
 };
@@ -92,7 +95,14 @@ pub struct Filter {
 }
 
 impl Filter {
-    fn matches(&self, deed: &Deed) -> bool {
+    pub(crate) fn needle_lower(&self) -> Option<String> {
+        self.text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+    }
+
+    pub(crate) fn matches_lower(&self, deed: &Deed, needle_lower: Option<&str>) -> bool {
         if self.kind.as_ref().is_some_and(|kind| deed.kind != *kind) {
             return false;
         }
@@ -103,12 +113,10 @@ impl Filter {
         {
             return false;
         }
-        if self
-            .text
-            .as_ref()
-            .is_some_and(|text| !text_matches(deed, text))
-        {
-            return false;
+        if let Some(needle) = needle_lower {
+            if !text_matches_lower(deed, needle) {
+                return false;
+            }
         }
         true
     }
@@ -119,12 +127,8 @@ impl Filter {
 /// contains it on its own: the name and a body's fields are not joined
 /// into one string. Case follows [`str::to_lowercase`], the standard
 /// library's Unicode case fold, so a title matches the way a seat typed it.
-fn text_matches(deed: &Deed, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let needle = needle.to_lowercase();
-    let hit = |hay: &str| hay.to_lowercase().contains(&needle);
+fn text_matches_lower(deed: &Deed, needle: &str) -> bool {
+    let hit = |hay: &str| hay.to_lowercase().contains(needle);
     if hit(&deed.name) {
         return true;
     }
@@ -171,6 +175,12 @@ impl Client {
     /// The store directory this client acts on.
     pub fn dir(&self) -> &std::path::Path {
         self.store.dir()
+    }
+
+    /// The underlying filesystem store for shared concurrent reads.
+    #[must_use]
+    pub fn store(&self) -> &FsStore {
+        &self.store
     }
 
     /// See [`FsStore::signer_public`].
@@ -317,12 +327,7 @@ impl Client {
     }
 
     pub fn list(&mut self) -> Result<Vec<Deed>> {
-        let bytes = wire::encode_request(&Request::List)?;
-        match wire::decode_response(&self.store.handle(&bytes)?)? {
-            Response::Deeds(ds) => Ok(ds),
-            Response::Err(e) => Err(map_err(&e)),
-            _ => Err(deed::Error::Decode("list response".into())),
-        }
+        self.store.list()
     }
 
     /// The deeds [`Self::list`] would return that match `filter`, in that
@@ -332,11 +337,7 @@ impl Client {
     ///
     /// Fails when the shelf cannot be read, as [`Self::list`] does.
     pub fn find(&mut self, filter: &Filter) -> Result<Vec<Deed>> {
-        let deeds = self.list()?;
-        Ok(deeds
-            .into_iter()
-            .filter(|deed| filter.matches(deed))
-            .collect())
+        self.store.find(filter)
     }
 
     pub fn trail(&mut self, id: &DeedId) -> Result<Vec<Deed>> {
