@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: deedar
+message: If you use this software, please cite it using the metadata from this file.
+type: software
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+    alias: HaoZeke
+license: MIT
+repository-code: "https://github.com/leidarljos/deedar"
+version: "0.8.1"
+keywords:
+  - deed
+  - content-addressed-store
+  - merkle-log
+  - rfc9162
+  - capn-proto
+abstract: >-
+  deedar stores the product of one unit of work as a deed: the bytes by
+  hash, who produced them, and the deeds they were made from. Each deed
+  is appended to a Merkle log. A reader who kept a head can show the deed
+  was in that log.
