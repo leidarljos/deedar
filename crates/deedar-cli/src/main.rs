@@ -122,8 +122,11 @@ fn dispatch(args: Vec<String>) -> Result<Report, String> {
             dir.display()
         );
         // An empty list is the answer for a store with no deeds; every other
-        // read needs a deed that is not there.
+        // read needs a deed that is not there. A bad flag is refused first,
+        // in the same words as when the store is there. The accession named
+        // by `--since` is not resolved here: there is no store to read.
         if rest.first().map(String::as_str) == Some("list") {
+            parse_list_query(&rest[1..])?;
             eprintln!("deedar: {note}");
             return Ok(Report {
                 text: String::new(),
@@ -1241,8 +1244,8 @@ fn verb_help(verb: &str) -> Option<&'static str> {
         "get" => {
             "deedar get ID\n\
              prints one deed, flattened, one field a line\n\
-             ID is an accession, or a prefix of one that names a single deed\n\
-             an unknown or ambiguous ID exits 1 and, for a prefix, lists the matches\n"
+             ID is an accession; a prefix of one is refused, and the line names the match\n\
+             an unknown ID or a prefix exits 1; an ambiguous prefix exits 1 and lists the matches\n"
         }
         "list" => {
             "deedar list [--kind KIND] [--agent ID] [--text WORDS] [--since ID] [--limit N]\n\
@@ -1251,6 +1254,7 @@ fn verb_help(verb: &str) -> Option<&'static str> {
              --since keeps the deeds after that accession; a unique prefix names it\n\
              --limit keeps the first N of the deeds that remain\n\
              an unknown or ambiguous id, or a limit that is not 1 or more, exits 1\n\
+             a blank or repeated --since or --limit, or a limit that is too large, exits 1\n\
              a tombstoned accession exits 1, as `get` does\n\
              a store with no deeds prints nothing\n"
         }
@@ -2270,8 +2274,14 @@ fn parse_list_query(args: &[String]) -> Result<ListQuery, String> {
             }
             "--agent" => agent = Some(list_value(args, &mut i, "--agent")?),
             "--text" => text = Some(list_value(args, &mut i, "--text")?),
-            "--since" => since = Some(list_value(args, &mut i, "--since")?),
+            "--since" => {
+                already_given(since.is_some(), "--since")?;
+                let raw = list_value(args, &mut i, "--since")?;
+                refuse_blank_since(&raw)?;
+                since = Some(raw);
+            }
             "--limit" => {
+                already_given(limit.is_some(), "--limit")?;
                 let raw = list_value(args, &mut i, "--limit")?;
                 limit = Some(parse_limit(&raw)?);
             }
@@ -2293,15 +2303,45 @@ fn parse_list_query(args: &[String]) -> Result<ListQuery, String> {
 /// What `list` takes, in the words an unknown flag uses.
 const LIST_TAKES: &str = "list takes --kind K, --agent A, --text T, --since ID and --limit N";
 
+/// `--limit` and `--since` each take one value. A second one is named
+/// before that value is read, so two equal values are still a repeat.
+fn already_given(set: bool, flag: &str) -> Result<(), String> {
+    if set {
+        Err(format!(
+            "list: {flag} was given more than once; it takes one value"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// A blank `--since` is not an accession. Whitespace alone is blank too.
+fn refuse_blank_since(raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        Err("list: --since needs an accession, not a blank value".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_limit(raw: &str) -> Result<usize, String> {
-    const MSG: &str = "list: --limit needs a whole number of 1 or more";
+    const WHOLE: &str = "list: --limit needs a whole number of 1 or more";
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(MSG.into());
+        return Err(WHOLE.into());
     }
     match raw.parse::<usize>() {
-        Ok(0) | Err(_) => Err(MSG.into()),
+        Ok(0) => Err(WHOLE.into()),
         Ok(n) => Ok(n),
+        Err(err) if *err.kind() == std::num::IntErrorKind::PosOverflow => Err(limit_too_large()),
+        Err(_) => Err(WHOLE.into()),
     }
+}
+
+fn limit_too_large() -> String {
+    format!(
+        "list: --limit is too large; the most it takes is {}",
+        usize::MAX
+    )
 }
 
 /// The accession `--since` names.

@@ -12,6 +12,7 @@ The store is ``--url``, else ``DEEDAR_URL``, else the seat's own store under the
 A read makes no store.
 With no URL set and no seat store, it names the seat path and stops.
 At a ``--url`` or ``DEEDAR_URL`` path with no store, ``list`` prints ``deedar: no store at PATH yet`` and how to create one on stderr, prints nothing else, and exits 0.
+A blank, repeated or too-large ``--since`` or ``--limit`` is refused first, with the ``list:`` line and exit 1, and the note is not printed.
 Every other read prints the same line and exits 1.
 ``url``, ``check`` and ``vouch`` need no store.
 
@@ -19,8 +20,8 @@ Every other read prints the same line and exits 1.
 Verb                                                                                Does
 =================================================================================== ===============================================================================================================================================================================================================================================================
 ``create KIND --name N --agent A [--path P] [--input DEED]... [--supersedes DEED]`` mint one deed; kind-specific flags below
-``get ID``                                                                          one deed, flattened
-``list``                                                                            every deed in accession order; ``--kind``, ``--agent`` and ``--text`` narrow it; ``--since ID`` keeps the deeds after that accession; ``--limit N`` keeps the first N
+``get ID``                                                                          one deed, flattened; a prefix is refused with the accession it matches
+``list``                                                                            every deed in accession order; ``--kind``, ``--agent`` and ``--text`` narrow it; ``--since ID`` keeps the deeds after that accession; ``--limit N`` keeps the first N; ``--since`` and ``--limit`` take one value each, and a blank ``--since`` is refused
 ``trail ID``                                                                        the deed and every input it was made from
 ``evidence ID... | -``                                                              the bytes are intact; one line each; non-zero on any failure
 ``current ID... | -``                                                               the tip of each supersede chain; non-zero when any citation is stale or missing

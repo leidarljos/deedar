@@ -578,6 +578,10 @@ fn list_parses_limit_and_since_as_flags_with_values() {
         &page,
         "deedar list [--kind KIND] [--agent ID] [--text WORDS] [--since ID] [--limit N]",
     );
+    line(
+        &page,
+        "a blank or repeated --since or --limit, or a limit that is too large, exits 1",
+    );
     assert_eq!(ok(home, &["list", "--help"]), page);
 
     let url = store_url(home);
@@ -607,5 +611,43 @@ fn list_parses_limit_and_since_as_flags_with_values() {
     assert!(
         err.contains("--since ID") && err.contains("--limit N"),
         "{err}"
+    );
+}
+
+/// `get` refuses a prefix and names the accession it matches. The page says
+/// so, and `get` on a unique prefix does it.
+#[test]
+fn get_help_says_a_prefix_is_refused_and_names_the_match() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let page = ok(home, &["get", "--help"]);
+    line(
+        &page,
+        "ID is an accession; a prefix of one is refused, and the line names the match",
+    );
+    line(
+        &page,
+        "an unknown ID or a prefix exits 1; an ambiguous prefix exits 1 and lists the matches",
+    );
+    assert!(!page.contains("names a single deed"), "{page}");
+    assert_eq!(ok(home, &["help", "get"]), page);
+    assert_eq!(ok(home, &["get", "-h"]), page);
+
+    let url = store_url(home);
+    create_quote(
+        home,
+        &url,
+        "deed-quote-survey",
+        &["--excerpt", "a surveyed line"],
+    );
+    let out = deedar(home, &["--url", &url, "get", "deed-quote-sur"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).as_ref(), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).as_ref(),
+        format!(
+            "deedar: prefix deed-quote-sur matches deed-quote-survey; \
+             `deedar --url {url} get deed-quote-survey`\n"
+        )
     );
 }
