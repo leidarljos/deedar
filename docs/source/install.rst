@@ -110,7 +110,7 @@ text, which can differ from this tree's, including the ``list`` flags.
 .. code:: console
 
    $ deedar --version
-   deedar 0.8.1
+   deedar 0.8.2
    $ deedar --help
    usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|checkpoint|cosign|verify-checkpoint|check-equivocation|attest|verify-dsse|lineage|migrate|host|url
    deedar --help            this page
@@ -118,7 +118,7 @@ text, which can differ from this tree's, including the ``list`` flags.
    deedar VERB --help       the page for one verb, with its flags
    deedar help VERB         the same page
    evidence, current and export take one id, several ids, or - to read them from stdin
-   list takes --kind KIND, --agent ID and --text WORDS
+   list takes --kind KIND, --agent ID, --text WORDS, --since ID and --limit N
    log takes head, list, audit, backfill, prove ID, or bridge SIZE
    import takes a satchel directory, and --allow-unsigned-head for a missing or unlisted signature
    check takes a satchel directory, --since KEPT_HEAD, --bridge FILE and --keep FILE; vouch takes sign FILE or check FILE

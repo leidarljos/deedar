@@ -1070,7 +1070,7 @@ fn finish(args: Vec<String>) -> Result<(String, Option<u8>), String> {
             let d = client.get(&id).map_err(|e| e.to_string())?;
             succeeded(Ok(format_one(&d)))
         }
-        Some("list") => succeeded(cmd_list(&mut client, &rest[1..])),
+        Some("list") => succeeded(cmd_list(&mut client, &url, &rest[1..])),
         Some("trail") => {
             let raw = rest.get(1).ok_or("trail needs an id")?;
             let id = resolve_id(&mut client, &url, raw)?;
@@ -1168,7 +1168,7 @@ fn usage() -> String {
      deedar VERB --help       the page for one verb, with its flags\n\
      deedar help VERB         the same page\n\
      evidence, current and export take one id, several ids, or - to read them from stdin\n\
-     list takes --kind KIND, --agent ID and --text WORDS\n\
+     list takes --kind KIND, --agent ID, --text WORDS, --since ID and --limit N\n\
      log takes head, list, audit, backfill, prove ID, or bridge SIZE\n\
      import takes a satchel directory, and --allow-unsigned-head for a missing or unlisted signature\n\
      check takes a satchel directory, --since KEPT_HEAD, --bridge FILE and --keep FILE; vouch takes sign FILE or check FILE\n\
@@ -1245,9 +1245,13 @@ fn verb_help(verb: &str) -> Option<&'static str> {
              an unknown or ambiguous ID exits 1 and, for a prefix, lists the matches\n"
         }
         "list" => {
-            "deedar list [--kind KIND] [--agent ID] [--text WORDS]\n\
+            "deedar list [--kind KIND] [--agent ID] [--text WORDS] [--since ID] [--limit N]\n\
              prints every deed in accession order, one block each\n\
-             a flag narrows the list; the flags given all have to match\n\
+             --kind, --agent and --text narrow the list; those given all have to match\n\
+             --since keeps the deeds after that accession; a unique prefix names it\n\
+             --limit keeps the first N of the deeds that remain\n\
+             an unknown or ambiguous id, or a limit that is not 1 or more, exits 1\n\
+             a tombstoned accession exits 1, as `get` does\n\
              a store with no deeds prints nothing\n"
         }
         "trail" => {
@@ -2216,14 +2220,47 @@ fn format_one(d: &Deed) -> String {
     out
 }
 
-/// `deedar list [--kind K] [--agent A] [--text T]`.
+/// `deedar list [--kind K] [--agent A] [--text T] [--since ID] [--limit N]`.
 ///
-/// An omitted flag does not constrain. The flags that are set all have to
-/// match, and the rows stay in accession order.
-fn cmd_list(client: &mut Client, args: &[String]) -> Result<String, String> {
+/// An omitted flag does not constrain. The `--kind`, `--agent` and `--text`
+/// flags that are set all have to match, and the rows stay in accession
+/// order. `--since` is applied before `--limit`. With neither of those two,
+/// the list is the one this command printed before.
+fn cmd_list(client: &mut Client, url: &str, args: &[String]) -> Result<String, String> {
+    let query = parse_list_query(args)?;
+    let since = match query.since {
+        Some(raw) => Some(resolve_since(client, url, &raw)?),
+        None => None,
+    };
+    let filter = Filter {
+        kind: query.kind,
+        agent: query.agent,
+        text: query.text,
+    };
+    let rows = if since.is_none() && query.limit.is_none() {
+        client.find(&filter).map_err(|e| e.to_string())?
+    } else {
+        client
+            .find_window(&filter, since.as_ref(), query.limit)
+            .map_err(|e| e.to_string())?
+    };
+    Ok(format_list(&rows))
+}
+
+struct ListQuery {
+    kind: Option<Kind>,
+    agent: Option<String>,
+    text: Option<String>,
+    since: Option<String>,
+    limit: Option<usize>,
+}
+
+fn parse_list_query(args: &[String]) -> Result<ListQuery, String> {
     let mut kind = None;
     let mut agent = None;
     let mut text = None;
+    let mut since = None;
+    let mut limit = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2233,18 +2270,71 @@ fn cmd_list(client: &mut Client, args: &[String]) -> Result<String, String> {
             }
             "--agent" => agent = Some(list_value(args, &mut i, "--agent")?),
             "--text" => text = Some(list_value(args, &mut i, "--text")?),
+            "--since" => since = Some(list_value(args, &mut i, "--since")?),
+            "--limit" => {
+                let raw = list_value(args, &mut i, "--limit")?;
+                limit = Some(parse_limit(&raw)?);
+            }
             other => {
-                return Err(format!(
-                    "list takes --kind K, --agent A and --text T, and also got {other}"
-                ))
+                return Err(format!("{LIST_TAKES}, and also got {other}"));
             }
         }
         i += 1;
     }
-    let rows = client
-        .find(&Filter { kind, agent, text })
-        .map_err(|e| e.to_string())?;
-    Ok(format_list(&rows))
+    Ok(ListQuery {
+        kind,
+        agent,
+        text,
+        since,
+        limit,
+    })
+}
+
+/// What `list` takes, in the words an unknown flag uses.
+const LIST_TAKES: &str = "list takes --kind K, --agent A, --text T, --since ID and --limit N";
+
+fn parse_limit(raw: &str) -> Result<usize, String> {
+    const MSG: &str = "list: --limit needs a whole number of 1 or more";
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MSG.into());
+    }
+    match raw.parse::<usize>() {
+        Ok(0) | Err(_) => Err(MSG.into()),
+        Ok(n) => Ok(n),
+    }
+}
+
+/// The accession `--since` names.
+///
+/// A unique prefix is that one deed, which `get` does not accept. An
+/// unknown or ambiguous id is the line `get` prints for it. A tombstoned
+/// accession is that line too: `get` resolves the id, then refuses to read
+/// the deed.
+fn resolve_since(client: &mut Client, url: &str, raw: &str) -> Result<DeedId, String> {
+    match client.resolve(raw) {
+        Ok(id) => match client.get(&id) {
+            Ok(_) => return Ok(id),
+            Err(e @ deed::Error::Tombstoned(_)) => return Err(e.to_string()),
+            Err(deed::Error::NotFound(_) | deed::Error::InvalidId(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        },
+        Err(deed::Error::NotFound(_) | deed::Error::InvalidId(_)) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let (ids, proper_prefix) = deedar::prefix_matches(client, raw).map_err(|e| e.to_string())?;
+    if let [only] = ids.as_slice() {
+        if proper_prefix {
+            return DeedId::parse(only).map_err(|e| e.to_string());
+        }
+    }
+    let line = deedar::explain_accession(
+        client,
+        raw,
+        &format!("deedar --url {url} list"),
+        &format!("deedar --url {url} get"),
+    )
+    .map_err(|e| e.to_string())?;
+    Err(line)
 }
 
 fn list_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {

@@ -55,7 +55,7 @@ deedar help              this page
 deedar VERB --help       the page for one verb, with its flags
 deedar help VERB         the same page
 evidence, current and export take one id, several ids, or - to read them from stdin
-list takes --kind KIND, --agent ID and --text WORDS
+list takes --kind KIND, --agent ID, --text WORDS, --since ID and --limit N
 log takes head, list, audit, backfill, prove ID, or bridge SIZE
 import takes a satchel directory, and --allow-unsigned-head for a missing or unlisted signature
 check takes a satchel directory, --since KEPT_HEAD, --bridge FILE and --keep FILE; vouch takes sign FILE or check FILE
@@ -252,7 +252,10 @@ fn no_verb_prints_usage_and_does_not_make_a_store() {
 fn usage_names_the_list_filters() {
     let home = tempfile::tempdir().unwrap();
     let page = ok(home.path(), &["--help"]);
-    line(&page, "list takes --kind KIND, --agent ID and --text WORDS");
+    line(
+        &page,
+        "list takes --kind KIND, --agent ID, --text WORDS, --since ID and --limit N",
+    );
 }
 
 #[test]
@@ -326,7 +329,7 @@ fn verb_pages_name_what_the_verb_takes() {
     let home = home.path();
     line(
         &ok(home, &["list", "--help"]),
-        "deedar list [--kind KIND] [--agent ID] [--text WORDS]",
+        "deedar list [--kind KIND] [--agent ID] [--text WORDS] [--since ID] [--limit N]",
     );
     line(
         &ok(home, &["export", "--help"]),
@@ -560,4 +563,49 @@ fn an_event_title_is_the_deed_name() {
         ],
     );
     assert!(named.contains("name=kept"), "{named}");
+}
+
+/// `--limit` and `--since` are flags with one value each.
+///
+/// The word after the flag is the value, even when it is spelled like
+/// another flag. A missing value is refused before the list is read.
+#[test]
+fn list_parses_limit_and_since_as_flags_with_values() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let page = ok(home, &["help", "list"]);
+    line(
+        &page,
+        "deedar list [--kind KIND] [--agent ID] [--text WORDS] [--since ID] [--limit N]",
+    );
+    assert_eq!(ok(home, &["list", "--help"]), page);
+
+    let url = store_url(home);
+    create_quote(home, &url, "deed-quote-one", &["--excerpt", "one"]);
+    let listed = ok(home, &["--url", &url, "list", "--text", "--limit"]);
+    assert_eq!(listed, "");
+
+    let missing = deedar(home, &["--url", &url, "list", "--limit"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&missing.stdout).as_ref(), "");
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr).as_ref(),
+        "deedar: --limit needs a value\n"
+    );
+    let since_missing = deedar(home, &["--url", &url, "list", "--since"]);
+    assert_eq!(since_missing.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&since_missing.stderr).as_ref(),
+        "deedar: --since needs a value\n"
+    );
+
+    let extra = deedar(home, &["--url", &url, "list", "--nope"]);
+    assert_eq!(extra.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&extra.stdout).as_ref(), "");
+    let err = String::from_utf8(extra.stderr).expect("stderr is utf8");
+    assert!(err.contains("and also got --nope"), "{err}");
+    assert!(
+        err.contains("--since ID") && err.contains("--limit N"),
+        "{err}"
+    );
 }

@@ -21,7 +21,7 @@ Every other read prints the same line and exits 1.
 |---+---|
 | =create KIND --name N --agent A [--path P] [--input DEED]... [--supersedes DEED]= | mint one deed; kind-specific flags below |
 | =get ID= | one deed, flattened |
-| =list= | every deed in accession order; =--kind=, =--agent= and =--text= narrow it |
+| =list= | every deed in accession order; =--kind=, =--agent= and =--text= narrow it; =--since ID= keeps the deeds after that accession; =--limit N= keeps the first N |
 | =trail ID= | the deed and every input it was made from |
 | =evidence ID... \vert -= | the bytes are intact; one line each; non-zero on any failure |
 | =current ID... \vert -= | the tip of each supersede chain; non-zero when any citation is stale or missing |

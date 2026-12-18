@@ -86,7 +86,9 @@ pub const EXIT_UNTRUSTED_SIGNER: u8 = 2;
 /// `text` is a case-insensitive substring of the name or of the body's
 /// excerpt, title, subject, step text or url. An edition, a form value, a
 /// table measure and an event's where are not those fields, so they do not
-/// count. Nothing is ranked, indexed or capped.
+/// count. Nothing is ranked, indexed or capped. A count, and a start after
+/// one accession, are not fields: [`Client::find_window`] applies those
+/// after this match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub kind: Option<Kind>,
@@ -119,6 +121,21 @@ impl Filter {
             }
         }
         true
+    }
+}
+
+/// Drop deeds at or before `since`, then keep the first `limit`.
+///
+/// `rows` are already in accession order. Accession order is byte order
+/// of the id, so "after" is a strict string compare. An unset bound
+/// changes nothing.
+fn window_deeds(rows: &mut Vec<Deed>, since: Option<&DeedId>, limit: Option<usize>) {
+    if let Some(id) = since {
+        let cursor = id.as_str();
+        rows.retain(|deed| deed.id.as_str() > cursor);
+    }
+    if let Some(n) = limit {
+        rows.truncate(n);
     }
 }
 
@@ -338,6 +355,28 @@ impl Client {
     /// Fails when the shelf cannot be read, as [`Self::list`] does.
     pub fn find(&mut self, filter: &Filter) -> Result<Vec<Deed>> {
         self.store.find(filter)
+    }
+
+    /// Deeds [`Self::find`] would return, past `since` and then at most `limit`.
+    ///
+    /// A deed stays when `since` is unset or its accession sorts after
+    /// `since`. `limit` keeps the first of the deeds that remain. Unset,
+    /// each bound leaves the rows [`Self::find`] returned, in that
+    /// accession order. Callers that only have a [`Filter`] keep calling
+    /// [`Self::find`]; this method is the extra cut.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the shelf cannot be read, as [`Self::find`] does.
+    pub fn find_window(
+        &mut self,
+        filter: &Filter,
+        since: Option<&DeedId>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Deed>> {
+        let mut rows = self.find(filter)?;
+        window_deeds(&mut rows, since, limit);
+        Ok(rows)
     }
 
     pub fn trail(&mut self, id: &DeedId) -> Result<Vec<Deed>> {
