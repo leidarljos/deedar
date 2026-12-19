@@ -14,7 +14,8 @@ The store is =--url=, else =DEEDAR_URL=, else the seat's own store under the use
 A read makes no store.
 With no URL set and no seat store, it names the seat path and stops.
 At a =--url= or =DEEDAR_URL= path with no store, =list= prints =deedar: no store at PATH yet= and how to create one on stderr, prints nothing else, and exits 0.
-A blank, repeated or too-large =--since= or =--limit= is refused first, with the =list:= line and exit 1, and the note is not printed.
+A flag =list= refuses at a store, such as a blank =--since= or a =--limit= of 0, is refused first in the same words, with exit 1, and the note is not printed.
+The accession =--since= names is not looked up, so an unknown one still prints the note.
 Every other read prints the same line and exits 1.
 =url=, =check= and =vouch= need no store.
 
