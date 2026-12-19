@@ -25,7 +25,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use deed::{Error, Result};
 
@@ -121,6 +121,11 @@ pub fn covered_for_test(bytes: &[u8]) -> Vec<u8> {
     covered(bytes)
 }
 
+fn read_regular(path: &Path) -> Result<Vec<u8>> {
+    crate::receipt::read_regular_opt(path)?
+        .ok_or_else(|| Error::Io(format!("{}: not a regular file", path.display())))
+}
+
 fn covered(bytes: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(DOMAIN.len() + 1 + bytes.len());
     message.extend_from_slice(DOMAIN);
@@ -143,14 +148,14 @@ pub fn sign(path: &Path) -> Result<PathBuf> {
                 .into(),
         )
     })?;
-    let bytes = std::fs::read(path).map_err(|e| Error::Io(e.to_string()))?;
+    let bytes = read_regular(path)?;
     let signature = key.sign(&covered(&bytes));
     let vouch = Vouch {
         signer: key.verifying_key().to_bytes(),
         signature: signature.to_bytes(),
     };
     let out = beside(path);
-    std::fs::write(&out, vouch.render()).map_err(|e| Error::Io(e.to_string()))?;
+    crate::fs::atomic_write(&out, vouch.render().as_bytes())?;
     Ok(out)
 }
 
@@ -167,14 +172,22 @@ pub fn sign(path: &Path) -> Result<PathBuf> {
 /// Fails when the signature is absent, malformed, or does not verify.
 pub fn check(path: &Path, accept: &BTreeSet<[u8; 32]>) -> Result<Checked> {
     let sig_path = beside(path);
-    let text = std::fs::read_to_string(&sig_path)
-        .map_err(|_| Error::Evidence(format!("no signature at {}", sig_path.display())))?;
+    let text = match crate::receipt::read_regular_opt(&sig_path)? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map_err(|_| Error::Evidence(format!("{}: not text", sig_path.display())))?,
+        None => {
+            return Err(Error::Evidence(format!(
+                "no signature at {}",
+                sig_path.display()
+            )));
+        }
+    };
     let vouch = Vouch::parse(&text)?;
-    let bytes = std::fs::read(path).map_err(|e| Error::Io(e.to_string()))?;
+    let bytes = read_regular(path)?;
 
     let key = VerifyingKey::from_bytes(&vouch.signer)
         .map_err(|_| Error::Evidence("vouch: not a verifying key".into()))?;
-    key.verify(&covered(&bytes), &Signature::from_bytes(&vouch.signature))
+    key.verify_strict(&covered(&bytes), &Signature::from_bytes(&vouch.signature))
         .map_err(|_| Error::Evidence("vouch: the signature does not cover these bytes".into()))?;
 
     Ok(Checked {

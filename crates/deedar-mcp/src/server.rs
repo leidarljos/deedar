@@ -251,6 +251,21 @@ fn bad(e: impl std::fmt::Display) -> McpError {
 /// for some other accession, such as a source the trail could not read, is
 /// still that caller's miss, with the store's own line. Every other error
 /// is the store's fault.
+/// A bridge file is caller input. A symlink is not followed: the path they
+/// named is the file that is read.
+fn read_bridge_file(path: &str) -> Result<String, McpError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
+    if !meta.file_type().is_file() {
+        return Err(McpError::invalid_params(
+            format!("bridge at {path} is not a regular file"),
+            None,
+        ));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))
+}
+
 fn tool_failure(
     store: &deedar::FsStore,
     raw: &str,
@@ -617,9 +632,7 @@ impl DeedarServer {
             .run_blocking(move |inner| {
                 let mut bridge_opt = None;
                 if let Some(path) = &args.since {
-                    let text = std::fs::read_to_string(path).map_err(|_| {
-                        McpError::invalid_params(format!("no bridge at {path}"), None)
-                    })?;
+                    let text = read_bridge_file(path)?;
                     let bridge = deedar::Bridge::parse(&text)
                         .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
                     bridge_opt = Some(bridge);

@@ -34,10 +34,9 @@ pub fn sidecar(store_dir: &Path, id: &DeedId) -> PathBuf {
 
 pub fn load(store_dir: &Path) -> Result<Option<[u8; 32]>> {
     let path = host_key_path(store_dir);
-    if !path.exists() {
+    let Some(bytes) = crate::receipt::read_regular_opt(&path)? else {
         return Ok(None);
-    }
-    let bytes = fs::read(&path).map_err(|e| Error::Io(e.to_string()))?;
+    };
     // Same width as the store's writer key: one HMAC-SHA256 tag (FIPS 180-4).
     if bytes.len() != 32 {
         return Err(Error::Io("host.key must be 32 bytes".into()));

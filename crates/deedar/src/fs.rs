@@ -33,6 +33,9 @@ pub struct LogTree {
     levels: Vec<Vec<[u8; 32]>>,
     head: crate::log::Head,
     position: std::collections::HashMap<String, usize>,
+    /// Log indexes of each deed digest. A digest is the commit the log wrote
+    /// at accession, so a lookup does not decode the shelf.
+    by_digest: std::collections::HashMap<String, Vec<usize>>,
 }
 
 #[inline]
@@ -65,8 +68,11 @@ impl LogTree {
         }
         let size = entries.len();
         let mut position = std::collections::HashMap::with_capacity(size);
+        let mut by_digest: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::with_capacity(size);
         for (at, e) in entries.iter().enumerate() {
             position.insert(e.id.clone(), at);
+            by_digest.entry(e.digest.clone()).or_default().push(at);
         }
         let mut tree = Self {
             entries,
@@ -76,6 +82,7 @@ impl LogTree {
                 root: String::new(),
             },
             position,
+            by_digest,
         };
         let root_hash = tree.subtree_hash(0, size);
         tree.head.root = crate::log::hex(&root_hash);
@@ -160,6 +167,18 @@ impl LogTree {
             self.consistency_rec(m - k, start + k, n - k, false, out);
             out.push(self.subtree_hash(start, k));
         }
+    }
+
+    /// Indexes of entries whose digest is `digest`, oldest first.
+    pub(crate) fn indexes_for_digest(&self, digest: &str) -> Option<&[usize]> {
+        self.by_digest.get(digest).map(Vec::as_slice)
+    }
+
+    /// The accession at log index `index` (the receipt's ticket), when the
+    /// log is at least that long and the id parses.
+    pub(crate) fn id_at(&self, index: usize) -> Option<DeedId> {
+        let entry = self.entries.get(index)?;
+        DeedId::parse(&entry.id).ok()
     }
 
     /// Prefix head over the first `size` leaves in O(popcount(size)) hashes.
@@ -317,16 +336,40 @@ fn metadata_stamp(m: &fs::Metadata) -> FileStamp {
 }
 
 fn path_stamp(path: &Path) -> FileStamp {
-    fs::metadata(path)
+    // `symlink_metadata` does not follow. A symlink must not inherit the
+    // target's stamp, or a replaced link would keep a cached deed.
+    fs::symlink_metadata(path)
         .map(|m| metadata_stamp(&m))
         .unwrap_or_else(|_| empty_stamp())
 }
 
 fn entry_stamp(entry: &fs::DirEntry) -> FileStamp {
-    match entry.metadata() {
-        Ok(m) if !m.file_type().is_symlink() => metadata_stamp(&m),
-        _ => path_stamp(&entry.path()),
+    entry
+        .metadata()
+        .map(|m| metadata_stamp(&m))
+        .unwrap_or_else(|_| empty_stamp())
+}
+
+/// What `symlink_metadata` says a store path is. Symlinks are [`FileKind::Other`]:
+/// the store never follows them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    Absent,
+    Regular,
+    Other,
+}
+
+pub(crate) fn file_kind(path: &Path) -> Result<FileKind> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileKind::Absent),
+        Err(e) => Err(Error::Io(format!("{}: {e}", path.display()))),
+        Ok(meta) if meta.file_type().is_file() => Ok(FileKind::Regular),
+        Ok(_) => Ok(FileKind::Other),
     }
+}
+
+fn not_regular(path: &Path) -> Error {
+    Error::Io(format!("{}: not a regular file", path.display()))
 }
 
 /// Decoded result for one `.cap` file on the shelf.
@@ -346,6 +389,9 @@ pub(crate) struct ShelfSnapshot {
     pub(crate) digests: Vec<String>,
     pub(crate) unreadable: Vec<Missing>,
     pub(crate) by_id: std::collections::HashMap<String, usize>,
+    /// Activity ids are the caller's ticket for a sitting. Empty ones are
+    /// not indexed: they are not a ticket.
+    by_activity: std::collections::HashMap<String, Vec<usize>>,
 }
 
 impl ShelfSnapshot {
@@ -370,8 +416,21 @@ impl ShelfSnapshot {
         let mut served = Vec::with_capacity(pairs.len());
         let mut digests = Vec::with_capacity(pairs.len());
         let mut by_id = std::collections::HashMap::with_capacity(pairs.len());
+        let mut by_activity: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
         for (idx, (deed, digest)) in pairs.into_iter().enumerate() {
             by_id.insert(deed.id.to_string(), idx);
+            if let Some(activity) = deed
+                .produced_by
+                .activity_id
+                .as_deref()
+                .filter(|activity| !activity.is_empty())
+            {
+                by_activity
+                    .entry(activity.to_string())
+                    .or_default()
+                    .push(idx);
+            }
             served.push(deed);
             digests.push(digest);
         }
@@ -380,6 +439,7 @@ impl ShelfSnapshot {
             digests,
             unreadable,
             by_id,
+            by_activity,
         }
     }
 }
@@ -437,6 +497,13 @@ impl FsStore {
         let fresh = !dir.join("layout").exists() && dir_is_empty(&dir.join("deeds"));
         fs::create_dir_all(dir.join("bytes")).map_err(|e| Error::Io(e.to_string()))?;
         fs::create_dir_all(dir.join("deeds")).map_err(|e| Error::Io(e.to_string()))?;
+        // The lock file is part of the store from the first open. Creating it
+        // on the first mutation would make a refused import look like a write.
+        let lock_path = dir.join("LOCK");
+        if matches!(file_kind(&lock_path)?, FileKind::Other) {
+            return Err(not_regular(&lock_path));
+        }
+        let _lock = open_rw_create(&lock_path)?;
         let signing_key = crate::host::load_signing_key()?;
         if fresh {
             if let Some(key) = &signing_key {
@@ -678,24 +745,22 @@ impl FsStore {
     /// the same id with any other field is refused as frozen.
     pub fn create(&mut self, req: CreateRequest) -> Result<(Deed, Evidence)> {
         if let Some(id) = &req.id {
-            if self.tomb_path(id).exists() {
-                return Err(Error::Frozen(id.to_string()));
-            }
+            self.reject_tomb_for_create(id)?;
         }
         if let Some(prior) = &req.supersedes {
-            if req.id.as_ref() == Some(prior) {
-                return Err(Error::InvalidBody("supersedes self".into()));
-            }
-            if !self.deed_path(prior).exists() {
-                return Err(Error::NotFound(prior.to_string()));
-            }
-            if self.successor_path(prior).exists() {
-                return Err(Error::Frozen(prior.to_string()));
-            }
+            self.reject_bad_supersedes(req.id.as_ref(), prior)?;
         }
+        let supersedes = req.supersedes.clone();
+        let deed = self.draft_deed(req)?;
+        // The check and the write share one lock, so two creates of one id
+        // cannot both pass the "absent" test and both append a log line.
+        self.with_store_lock(|| self.finish_create(deed, supersedes))
+    }
+
+    fn draft_deed(&self, req: CreateRequest) -> Result<Deed> {
         let mut body = req.body;
         self.ingest_body(&mut body)?;
-        let draft = Draft {
+        Deed::from_draft(Draft {
             id: req.id,
             name: req.name,
             sources: req.sources,
@@ -705,24 +770,90 @@ impl FsStore {
             },
             grants: req.grants,
             body,
-        };
-        let deed = Deed::from_draft(draft)?;
-        if self.deed_path(&deed.id).exists() && req.supersedes.is_none() {
-            if let Ok(prior) = self.get(&deed.id) {
-                if prior == deed {
-                    let evidence = self.load_evidence(&deed.id)?;
-                    return Ok((prior, evidence));
-                }
-            }
+        })
+    }
+
+    fn reject_tomb_for_create(&self, id: &DeedId) -> Result<()> {
+        match file_kind(&self.tomb_path(id))? {
+            FileKind::Absent => Ok(()),
+            FileKind::Regular => Err(Error::Frozen(id.to_string())),
+            FileKind::Other => Err(not_regular(&self.tomb_path(id))),
         }
-        if self.deed_path(&deed.id).exists() || self.tomb_path(&deed.id).exists() {
-            return Err(Error::Frozen(deed.id.to_string()));
+    }
+
+    fn reject_bad_supersedes(&self, id: Option<&DeedId>, prior: &DeedId) -> Result<()> {
+        if id == Some(prior) {
+            return Err(Error::InvalidBody("supersedes self".into()));
         }
+        match file_kind(&self.deed_path(prior))? {
+            FileKind::Regular => {}
+            FileKind::Absent => return Err(Error::NotFound(prior.to_string())),
+            FileKind::Other => return Err(not_regular(&self.deed_path(prior))),
+        }
+        match file_kind(&self.successor_path(prior))? {
+            FileKind::Absent => Ok(()),
+            FileKind::Regular => Err(Error::Frozen(prior.to_string())),
+            FileKind::Other => Err(not_regular(&self.successor_path(prior))),
+        }
+    }
+
+    fn finish_create(&self, deed: Deed, supersedes: Option<DeedId>) -> Result<(Deed, Evidence)> {
+        self.reject_tomb_for_create(&deed.id)?;
+        if let Some(prior) = &supersedes {
+            self.reject_bad_supersedes(Some(&deed.id), prior)?;
+        }
+        if self.same_deed_again(&deed, supersedes.is_some())? {
+            return self.replay_create(&deed);
+        }
+        match file_kind(&self.deed_path(&deed.id))? {
+            FileKind::Absent => {}
+            FileKind::Regular => return Err(Error::Frozen(deed.id.to_string())),
+            FileKind::Other => return Err(not_regular(&self.deed_path(&deed.id))),
+        }
+        self.write_new_deed(deed, supersedes)
+    }
+
+    fn same_deed_again(&self, deed: &Deed, superseding: bool) -> Result<bool> {
+        if superseding {
+            return Ok(false);
+        }
+        if !matches!(file_kind(&self.deed_path(&deed.id))?, FileKind::Regular) {
+            return Ok(false);
+        }
+        match self.get(&deed.id) {
+            Ok(prior) => Ok(prior == *deed),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn replay_create(&self, deed: &Deed) -> Result<(Deed, Evidence)> {
+        let prior = self.get(&deed.id)?;
+        let evidence = self.load_evidence(&deed.id)?;
+        // A crash after the deed file and before the log line leaves a deed
+        // a rerun can finish. An identical line already in the log is not
+        // written again.
+        self.append_log(&prior, evidence.unix_time)?;
+        Ok((prior, evidence))
+    }
+
+    fn write_new_deed(&self, deed: Deed, supersedes: Option<DeedId>) -> Result<(Deed, Evidence)> {
         let evidence = self.issue_evidence(&deed)?;
         let frame = wire::encode_response(&Response::Deed(deed.clone()))?;
         atomic_write(&self.deed_path(&deed.id), &frame)?;
         self.note_deed_created(&deed);
         self.bump_epoch();
+        self.write_evidence_and_sidecar(&deed, &evidence)?;
+        if let Some(prior) = supersedes {
+            self.record_supersedes(&deed.id, &prior)?;
+        }
+        // The log goes last, so an entry never names a deed the store failed
+        // to write. The other order would let a crash leave a head covering
+        // something no reader can fetch.
+        self.append_log(&deed, evidence.unix_time)?;
+        Ok((deed, evidence))
+    }
+
+    fn write_evidence_and_sidecar(&self, deed: &Deed, evidence: &Evidence) -> Result<()> {
         let eframe = wire::encode_response(&Response::Created {
             deed: deed.clone(),
             evidence: evidence.clone(),
@@ -733,23 +864,36 @@ impl FsStore {
         // Both cover the same canonical bytes.
         if let Some(signing) = &self.signing_key {
             let signed =
-                crate::host::sign_ed25519(signing, &wire::deed_bytes(&deed), evidence.unix_time);
+                crate::host::sign_ed25519(signing, &wire::deed_bytes(deed), evidence.unix_time);
             atomic_write(&crate::host::sidecar(&self.dir, &deed.id), &signed)?;
         } else if let Some(host_key) = &self.host_key {
-            let mac = crate::host::sign(host_key, &wire::deed_bytes(&deed), evidence.unix_time)?;
+            let mac = crate::host::sign(host_key, &wire::deed_bytes(deed), evidence.unix_time)?;
             atomic_write(&crate::host::sidecar(&self.dir, &deed.id), &mac)?;
         }
-        if let Some(prior) = req.supersedes {
-            self.record_supersedes(&deed.id, &prior)?;
+        Ok(())
+    }
+
+    /// Run `body` while this process holds the store lock.
+    ///
+    /// The lock is a file beside the deeds, not the log. Log readers take a
+    /// shared lock on the log; writers take this lock first and the log lock
+    /// inside [`Self::append_log`], so the two never invert.
+    pub(crate) fn with_store_lock<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let path = self.dir.join("LOCK");
+        if matches!(file_kind(&path)?, FileKind::Other) {
+            return Err(not_regular(&path));
         }
-        // The log goes last, so an entry never names a deed the store failed
-        // to write. The other order would let a crash leave a head covering
-        // something no reader can fetch.
-        self.append_log(&deed, evidence.unix_time)?;
-        Ok((deed, evidence))
+        let file = open_rw_create(&path)?;
+        lock_exclusive(&file)?;
+        body()
     }
 
     /// Add one deed to the append-only log.
+    ///
+    /// A torn tail from a crash is cut back to the last committed newline
+    /// before the new line is written, so the new entry cannot glue onto it.
+    /// The same id with the same digest and time is already logged: writing
+    /// it again would fork the tree. A different digest or time is refused.
     pub(crate) fn append_log(&self, deed: &Deed, unix_time: u64) -> Result<()> {
         let entry = crate::log::Entry {
             id: deed.id.to_string(),
@@ -757,22 +901,19 @@ impl FsStore {
             unix_time,
         };
         let path = self.log_path();
-        let created = !path.exists();
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| Error::Io(e.to_string()))?;
-        // Two processes minting at once append whole lines, not interleaved
-        // bytes: the log is held for the one write.
+        if matches!(file_kind(&path)?, FileKind::Other) {
+            return Err(not_regular(&path));
+        }
+        let created = matches!(file_kind(&path)?, FileKind::Absent);
+        let mut file = open_rw_create(&path)?;
         lock_exclusive(&file)?;
-        std::io::Write::write_all(&mut file, entry.line().as_bytes())
-            .and_then(|()| file.sync_data())
-            .map_err(|e| Error::Io(e.to_string()))?;
+        let wrote = commit_log_line(&mut file, &entry)?;
         if created {
             sync_parent_dir(&path);
         }
-        self.bump_epoch();
+        if wrote {
+            self.bump_epoch();
+        }
         Ok(())
     }
 
@@ -785,6 +926,10 @@ impl FsStore {
     /// Fails when the store or the log cannot be read, or the log cannot be
     /// appended to.
     pub fn log_backfill(&self) -> Result<Vec<String>> {
+        self.with_store_lock(|| self.backfill_unlogged())
+    }
+
+    fn backfill_unlogged(&self) -> Result<Vec<String>> {
         let audit = self.log_audit()?;
         let mut added = Vec::new();
         for id in audit.unlogged {
@@ -808,21 +953,84 @@ impl FsStore {
             .unwrap_or(0)
     }
 
-    /// Every entry the log holds, in the order they were appended.
+    /// Every committed entry the log holds, in the order they were appended.
+    ///
+    /// A trailing partial line is not an entry. A line with a newline that
+    /// does not parse fails the read: nothing in the committed prefix is skipped.
     ///
     /// # Errors
     ///
-    /// Fails when a line is not an entry; nothing is skipped.
+    /// Fails when the log is not a regular file, or a committed line is not an entry.
     pub fn log_entries(&self) -> Result<Vec<crate::log::Entry>> {
         let path = self.log_path();
-        if !path.exists() {
-            return Ok(Vec::new());
+        match file_kind(&path)? {
+            FileKind::Absent => return Ok(Vec::new()),
+            FileKind::Other => return Err(not_regular(&path)),
+            FileKind::Regular => {}
         }
-        let text = fs::read_to_string(&path).map_err(|e| Error::Io(e.to_string()))?;
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(crate::log::Entry::parse)
-            .collect()
+        let mut file = open_nofollow(&path)?;
+        lock_shared(&file)?;
+        let bytes = read_to_end(&mut file)?;
+        drop(file);
+        parse_committed(&bytes)
+    }
+
+    /// The accession whose logged digest is `digest` and whose bytes still
+    /// hash to it. A tombstone or a rewritten deed is not a hit. `Ok(None)`
+    /// means the log does not currently prove that digest, and the caller
+    /// walks the shelf for an unlogged deed.
+    pub(crate) fn logged_id_for_digest(&self, digest: &str) -> Result<Option<DeedId>> {
+        let tree = self.cached_tree()?;
+        let Some(indexes) = tree.indexes_for_digest(digest) else {
+            return Ok(None);
+        };
+        for &at in indexes.iter().rev() {
+            let Some(id) = tree.id_at(at) else {
+                continue;
+            };
+            if self.digest_still_logged(&id, digest)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn digest_still_logged(&self, id: &DeedId, digest: &str) -> Result<bool> {
+        match self.get(id) {
+            Ok(deed) => Ok(crate::digest::deed_digest(&deed) == digest),
+            // Gone, tombstoned, or no longer a deed: not a hit. The shelf
+            // walk is what finds an unlogged deed with this digest.
+            Err(Error::NotFound(_)) | Err(Error::Tombstoned(_)) | Err(Error::Decode(_)) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deeds whose `producedBy.activityId` is `activity_id`, in accession order.
+    ///
+    /// The shelf snapshot keeps that index, so a repeated lookup does not walk
+    /// every deed again once the shelf is cached. An empty activity id is not
+    /// a ticket and matches nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the shelf cannot be read.
+    pub fn deeds_for_activity(&self, activity_id: &str) -> Result<Vec<Deed>> {
+        let snap = self.cached_shelf()?;
+        let Some(indexes) = snap.by_activity.get(activity_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(indexes.iter().map(|&at| snap.served[at].clone()).collect())
+    }
+
+    /// Accession at log index `index`, the ticket a receipt records.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log cannot be read. `Ok(None)` when `index` is past the end.
+    pub fn id_at_log_index(&self, index: usize) -> Result<Option<DeedId>> {
+        Ok(self.cached_tree()?.id_at(index))
     }
 
     /// The head over everything logged so far.
@@ -1051,14 +1259,14 @@ impl FsStore {
         atomic_write_bag(&path, &bytes)?;
         written.push(path);
 
-        if let Ok(raw) = fs::read(self.evidence_path(id)) {
+        if let Ok(raw) = read_store_bytes(&self.evidence_path(id)) {
             let path = out.join("evidence.bin");
             atomic_write_bag(&path, &raw)?;
             written.push(path);
         }
         // The host sidecar travels when there is one: it is the signature a
         // receiver checks the bytes against.
-        if let Ok(raw) = fs::read(crate::host::sidecar(&self.dir, id)) {
+        if let Ok(raw) = read_store_bytes(&crate::host::sidecar(&self.dir, id)) {
             let path = out.join("host");
             atomic_write_bag(&path, &raw)?;
             written.push(path);
@@ -1070,12 +1278,16 @@ impl FsStore {
             let dir = out.join("bytes");
             fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
             let path = dir.join(hex);
-            let tmp = path.with_extension("tmp");
-            let digest = copy_hashed(&self.dir.join("bytes").join(hex), &tmp, |_| {
-                Error::Evidence(format!(
-                    "{id}: path sha256:{hex} has no bytes in this store to hand over"
-                ))
-            })?;
+            let (tmp, digest) = copy_hashed(
+                &self.dir.join("bytes").join(hex),
+                &path,
+                |_| {
+                    Error::Evidence(format!(
+                        "{id}: path sha256:{hex} has no bytes in this store to hand over"
+                    ))
+                },
+                false,
+            )?;
             if digest != hex {
                 let _ = fs::remove_file(&tmp);
                 return Err(Error::Evidence(format!("path sha256:{hex} does not match")));
@@ -1138,19 +1350,58 @@ impl FsStore {
     }
 
     pub fn get(&self, id: &DeedId) -> Result<Deed> {
-        if self.tomb_path(id).exists() {
-            return Err(Error::Tombstoned(id.to_string()));
+        self.reject_live_tomb(id)?;
+        let path = self.deed_path(id);
+        match file_kind(&path)? {
+            FileKind::Absent => return Err(Error::NotFound(id.to_string())),
+            FileKind::Other => return Err(not_regular(&path)),
+            FileKind::Regular => {}
         }
-        let bytes = fs::read(self.deed_path(id)).map_err(|_| Error::NotFound(id.to_string()))?;
-        match wire::decode_response(&bytes)? {
-            Response::Deed(d) => {
-                if d.id != *id {
-                    return Err(Error::Decode(format!("accession {id} holds {}", d.id)));
-                }
-                Ok(d)
-            }
-            _ => Err(Error::Decode("expected deed frame".into())),
+        let stamp = path_stamp(&path);
+        if let Some(deed) = self.cached_ok_deed(id, stamp) {
+            return Ok(deed);
         }
+        let deed = decode_deed_file(&path, id)?;
+        if path_stamp(&path) == stamp {
+            let digest = crate::digest::deed_digest(&deed);
+            self.remember_cap(
+                id,
+                stamp,
+                CachedCap::Ok {
+                    deed: Box::new(deed.clone()),
+                    digest,
+                },
+            );
+        }
+        Ok(deed)
+    }
+
+    fn reject_live_tomb(&self, id: &DeedId) -> Result<()> {
+        match file_kind(&self.tomb_path(id))? {
+            FileKind::Absent => Ok(()),
+            FileKind::Regular => Err(Error::Tombstoned(id.to_string())),
+            FileKind::Other => Err(not_regular(&self.tomb_path(id))),
+        }
+    }
+
+    fn cached_ok_deed(&self, id: &DeedId, stamp: FileStamp) -> Option<Deed> {
+        let cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entries.get(id.as_str())?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        match &entry.outcome {
+            CachedCap::Ok { deed, .. } => Some((**deed).clone()),
+            CachedCap::Err(_) => None,
+        }
+    }
+
+    fn remember_cap(&self, id: &DeedId, stamp: FileStamp, outcome: CachedCap) {
+        let mut cache = self.shelf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .entries
+            .insert(id.to_string(), CachedCapEntry { stamp, outcome });
+        cache.snapshot = None;
     }
 
     pub fn list(&self) -> Result<Vec<Deed>> {
@@ -1256,20 +1507,7 @@ impl FsStore {
         let entries = fs::read_dir(self.dir.join("deeds")).map_err(|e| Error::Io(e.to_string()))?;
         for entry in entries {
             let entry = entry.map_err(|e| Error::Io(e.to_string()))?;
-            let fname = entry.file_name();
-            let Some(name) = fname.to_str() else {
-                continue;
-            };
-            if let Some(stem) = name.strip_suffix(".tomb") {
-                if !stem.is_empty() {
-                    tombs.insert(stem.to_string());
-                }
-            } else if let Some(stem) = name.strip_suffix(".cap") {
-                if let Ok(id) = DeedId::parse(stem) {
-                    let stamp = entry_stamp(&entry);
-                    caps.push((id, stamp));
-                }
-            }
+            classify_shelf_entry(&entry, &mut tombs, &mut caps)?;
         }
         if !tombs.is_empty() {
             caps.retain(|(id, _)| !tombs.contains(id.as_str()));
@@ -1278,11 +1516,16 @@ impl FsStore {
     }
 
     pub fn delete(&mut self, id: &DeedId) -> Result<()> {
-        if self.tomb_path(id).exists() {
-            return Err(Error::Tombstoned(id.to_string()));
-        }
-        if !self.deed_path(id).exists() {
-            return Err(Error::NotFound(id.to_string()));
+        let id = id.clone();
+        self.with_store_lock(|| self.delete_locked(&id))
+    }
+
+    fn delete_locked(&self, id: &DeedId) -> Result<()> {
+        self.reject_live_tomb(id)?;
+        match file_kind(&self.deed_path(id))? {
+            FileKind::Regular => {}
+            FileKind::Absent => return Err(Error::NotFound(id.to_string())),
+            FileKind::Other => return Err(not_regular(&self.deed_path(id))),
         }
         atomic_write(&self.tomb_path(id), b"tomb")?;
         self.note_deed_deleted(id);
@@ -1297,8 +1540,11 @@ impl FsStore {
 
     pub fn timestamp(&mut self, id: &DeedId) -> Result<PathBuf> {
         self.get(id)?;
-        let bytes =
-            fs::read(self.evidence_path(id)).map_err(|_| Error::Evidence("missing".into()))?;
+        let bytes = match read_store_bytes(&self.evidence_path(id)) {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Err(Error::Evidence("missing".into())),
+            Err(e) => return Err(e),
+        };
         let req = timestamp_req(&imprint_hash(&bytes));
         match std::env::var("DEEDAR_TSA") {
             Ok(url) if !url.is_empty() => match post_query(&url, &req) {
@@ -1367,8 +1613,11 @@ impl FsStore {
     }
 
     fn load_evidence(&self, id: &DeedId) -> Result<Evidence> {
-        let bytes =
-            fs::read(self.evidence_path(id)).map_err(|_| Error::Evidence("missing".into()))?;
+        let bytes = match read_store_bytes(&self.evidence_path(id)) {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Err(Error::Evidence("missing".into())),
+            Err(e) => return Err(e),
+        };
         match wire::decode_response(&bytes)? {
             Response::Created { evidence, .. } => Ok(evidence),
             _ => Err(Error::Decode("expected evidence frame".into())),
@@ -1376,21 +1625,22 @@ impl FsStore {
     }
 
     pub(crate) fn deed_digest_in_store(&self, id: &DeedId) -> Result<String> {
-        let bytes = fs::read(self.deed_path(id)).map_err(|_| Error::NotFound(id.to_string()))?;
-        match wire::decode_response(&bytes)? {
-            Response::Deed(d) => {
-                if d.id != *id {
-                    return Err(Error::Decode(format!("accession {id} holds {}", d.id)));
-                }
-                Ok(crate::digest::deed_digest(&d))
-            }
-            _ => Err(Error::Decode("expected deed frame".into())),
-        }
+        let deed = decode_deed_file(&self.deed_path(id), id)?;
+        Ok(crate::digest::deed_digest(&deed))
     }
 
     pub(crate) fn verify_blob(&self, hex: &str) -> Result<()> {
         let dest = self.dir.join("bytes").join(hex);
-        let digest = sha256_file(&dest, |_| Error::Evidence(format!("path {hex} missing")))?;
+        match file_kind(&dest)? {
+            FileKind::Absent => return Err(Error::Evidence(format!("path {hex} missing"))),
+            FileKind::Other => {
+                return Err(Error::Evidence(format!(
+                    "path sha256:{hex} is not a regular file"
+                )));
+            }
+            FileKind::Regular => {}
+        }
+        let digest = sha256_store_file(&dest, |_| Error::Evidence(format!("path {hex} missing")))?;
         if digest != hex {
             return Err(Error::Evidence(format!("path sha256:{hex} does not match")));
         }
@@ -1431,10 +1681,10 @@ impl FsStore {
     /// it: a verifier that can mint cannot attest.
     fn check_host_bytes(&self, deed_bytes: &[u8], id: &DeedId, ev: &Evidence) -> Result<()> {
         let path = crate::host::sidecar(&self.dir, id);
-        let sidecar = if path.exists() {
-            Some(fs::read(&path).map_err(|e| Error::Io(e.to_string()))?)
-        } else {
-            None
+        let sidecar = match file_kind(&path)? {
+            FileKind::Absent => None,
+            FileKind::Other => return Err(not_regular(&path)),
+            FileKind::Regular => Some(read_store_bytes(&path)?),
         };
         self.check_host_sidecar_bytes(deed_bytes, ev, sidecar.as_deref())
     }
@@ -1522,22 +1772,24 @@ impl FsStore {
         let n = INGESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let io = |e: std::io::Error| Error::Io(e.to_string());
         let shelf = self.dir.join("bytes");
-        let tmp = shelf.join(format!("ingest.{}.{n}.tmp", std::process::id()));
-        let hex = match copy_hashed(path, &tmp, io) {
-            Ok(hex) => {
+        let tmp_hint = shelf.join(format!("ingest.{}.{n}.tmp", std::process::id()));
+        let hex = match copy_hashed(path, &tmp_hint, io, true) {
+            Ok((tmp, hex)) => {
                 let dest = shelf.join(&hex);
-                if dest.exists() {
-                    fs::remove_file(&tmp)
-                } else {
-                    fs::rename(&tmp, &dest)
+                match file_kind(&dest)? {
+                    FileKind::Regular => fs::remove_file(&tmp).map_err(io)?,
+                    FileKind::Absent => fs::rename(&tmp, &dest).map_err(io)?,
+                    FileKind::Other => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(not_regular(&dest));
+                    }
                 }
-                .map_err(io)?;
                 hex
             }
             // A shelf this process cannot write to still answers a rerun of
             // the same create from the bytes it already holds.
             Err(e) => match sha256_file(path, io) {
-                Ok(hex) if shelf.join(&hex).exists() => hex,
+                Ok(hex) if matches!(file_kind(&shelf.join(&hex))?, FileKind::Regular) => hex,
                 _ => return Err(e),
             },
         };
@@ -1601,23 +1853,15 @@ pub(crate) fn atomic_write_bag(dest: &Path, bytes: &[u8]) -> Result<()> {
 
 fn atomic_write_impl(dest: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut name = dest
-        .file_name()
-        .map(|file| file.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("deedar"));
-    name.push(format!(".{}.{n}.tmp", std::process::id()));
-    let tmp = dest.with_file_name(name);
+    let (tmp, mut file) = create_unique_file(dest)?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
+        file.write_all(bytes)?;
         if sync {
-            f.sync_all()?;
+            file.sync_all()?;
         }
         Ok(())
     })();
+    drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Io(e.to_string()));
@@ -1682,19 +1926,7 @@ fn rebuild_shelf_snapshot(
 }
 
 fn decode_cap_file(path: &Path, id: &DeedId) -> CachedCap {
-    let decoded = fs::read(path)
-        .map_err(|_| Error::NotFound(id.to_string()))
-        .and_then(|bytes| match wire::decode_response(&bytes)? {
-            Response::Deed(d) => {
-                if d.id != *id {
-                    Err(Error::Decode(format!("accession {id} holds {}", d.id)))
-                } else {
-                    Ok(d)
-                }
-            }
-            _ => Err(Error::Decode("expected deed frame".into())),
-        });
-    match decoded {
+    match decode_deed_file(path, id) {
         Ok(deed) => {
             let digest = crate::digest::deed_digest(&deed);
             CachedCap::Ok {
@@ -1703,6 +1935,19 @@ fn decode_cap_file(path: &Path, id: &DeedId) -> CachedCap {
             }
         }
         Err(e) => CachedCap::Err(e.to_string()),
+    }
+}
+
+fn decode_deed_file(path: &Path, id: &DeedId) -> Result<Deed> {
+    let bytes = match read_store_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(Error::NotFound(_)) => return Err(Error::NotFound(id.to_string())),
+        Err(e) => return Err(e),
+    };
+    match wire::decode_response(&bytes)? {
+        Response::Deed(d) if d.id == *id => Ok(d),
+        Response::Deed(d) => Err(Error::Decode(format!("accession {id} holds {}", d.id))),
+        _ => Err(Error::Decode("expected deed frame".into())),
     }
 }
 
@@ -1729,17 +1974,18 @@ fn load_writer_key(path: &Path) -> Result<[u8; 32]> {
 ///
 /// Any other length is the refusal a truncated or replaced key already gets.
 fn read_writer_key(path: &Path) -> Result<Option<[u8; 32]>> {
-    match fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Io(e.to_string())),
-        Ok(bytes) if bytes.len() == 32 => {
-            // The key `seed_key` writes: 32 bytes, the HMAC-SHA256 tag width.
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes);
-            Ok(Some(key))
-        }
-        Ok(_) => Err(Error::Io("writer.key must be 32 bytes".into())),
+    let bytes = match read_store_bytes(path) {
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(bytes) => bytes,
+    };
+    if bytes.len() != 32 {
+        return Err(Error::Io("writer.key must be 32 bytes".into()));
     }
+    // The key `seed_key` writes: 32 bytes, the HMAC-SHA256 tag width.
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(Some(key))
 }
 
 /// Link `bytes` onto `path` under a new inode.
@@ -1820,22 +2066,33 @@ fn sha256_file(path: &Path, unreadable: impl Fn(std::io::Error) -> Error) -> Res
     sha256_through(from, &mut std::io::sink(), &unreadable)
 }
 
-/// Copy the file at `from` to a new file at `tmp` and return the sha256 hex
-/// of what was copied, for the caller to rename into place. `tmp` is opened
-/// only once `from` is, and a copy that fails removes it again, so a missing
-/// source leaves nothing behind.
+/// Copy `from` into a new file beside `dest_hint` and return that path and
+/// the sha256 hex. `follow` is for a path the caller named. Store bytes pass
+/// `false`, so a symlink is not the product. The temporary file is created
+/// with `O_EXCL` and `O_NOFOLLOW`: a planted name is not followed or replaced.
 fn copy_hashed(
     from: &Path,
-    tmp: &Path,
+    dest_hint: &Path,
     unreadable: impl Fn(std::io::Error) -> Error,
-) -> Result<String> {
-    let src = fs::File::open(from).map_err(&unreadable)?;
-    let mut dst = fs::File::create(tmp).map_err(|e| Error::Io(e.to_string()))?;
+    follow: bool,
+) -> Result<(PathBuf, String)> {
+    let src = if follow {
+        fs::File::open(from).map_err(&unreadable)?
+    } else {
+        open_nofollow_io(from).map_err(&unreadable)?
+    };
+    let (tmp, mut dst) = create_unique_file(dest_hint)?;
     let hex = sha256_through(src, &mut dst, &unreadable);
+    drop(dst);
     if hex.is_err() {
-        let _ = fs::remove_file(tmp);
+        let _ = fs::remove_file(&tmp);
     }
-    hex
+    hex.map(|hex| (tmp, hex))
+}
+
+fn sha256_store_file(path: &Path, unreadable: impl Fn(std::io::Error) -> Error) -> Result<String> {
+    let from = open_nofollow_io(path).map_err(&unreadable)?;
+    sha256_through(from, &mut std::io::sink(), &unreadable)
 }
 
 /// A fresh writer key from the kernel's random source.
@@ -1864,6 +2121,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         // POSIX owner read and write, and no other mode bits. This file is the key.
         .mode(0o600)
         .open(path)
@@ -1922,7 +2180,15 @@ fn lock_exclusive(file: &fs::File) -> Result<()> {
     lock_exclusive_io(file, log_lock_timeout()).map_err(|e| Error::Io(e.to_string()))
 }
 
+fn lock_shared(file: &fs::File) -> Result<()> {
+    flock_wait(file, libc::LOCK_SH, log_lock_timeout()).map_err(|e| Error::Io(e.to_string()))
+}
+
 fn lock_exclusive_io(file: &fs::File, timeout: std::time::Duration) -> std::io::Result<()> {
+    flock_wait(file, libc::LOCK_EX, timeout)
+}
+
+fn flock_wait(file: &fs::File, mode: i32, timeout: std::time::Duration) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     use std::time::{Duration, Instant};
 
@@ -1930,8 +2196,8 @@ fn lock_exclusive_io(file: &fs::File, timeout: std::time::Duration) -> std::io::
     let max_backoff = Duration::from_millis(LOG_LOCK_MAX_BACKOFF_MS);
     let mut backoff = Duration::from_millis(LOG_LOCK_INITIAL_BACKOFF_MS);
     loop {
-        // SAFETY: flock on a descriptor the caller owns for the write that follows.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        // SAFETY: flock on a descriptor the caller owns for the read or write that follows.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
         if rc == 0 {
             return Ok(());
         }
@@ -1953,6 +2219,160 @@ fn lock_exclusive_io(file: &fs::File, timeout: std::time::Duration) -> std::io::
         std::thread::sleep(backoff.min(remaining));
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
+}
+
+fn classify_shelf_entry(
+    entry: &fs::DirEntry,
+    tombs: &mut std::collections::HashSet<String>,
+    caps: &mut Vec<(DeedId, FileStamp)>,
+) -> Result<()> {
+    let file_name = entry.file_name();
+    let Some(name) = file_name.to_str() else {
+        return Ok(());
+    };
+    let kind = entry
+        .file_type()
+        .map_err(|e| Error::Io(format!("{}: {e}", entry.path().display())))?;
+    if let Some(stem) = name.strip_suffix(".tomb") {
+        if stem.is_empty() {
+            return Ok(());
+        }
+        if !kind.is_file() {
+            return Err(not_regular(&entry.path()));
+        }
+        tombs.insert(stem.to_string());
+        return Ok(());
+    }
+    if let Some(stem) = name.strip_suffix(".cap") {
+        if let Ok(id) = DeedId::parse(stem) {
+            caps.push((id, entry_stamp(entry)));
+        }
+    }
+    Ok(())
+}
+
+fn commit_log_line(file: &mut fs::File, entry: &crate::log::Entry) -> Result<bool> {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes = read_to_end(file)?;
+    let committed = crate::log::committed_prefix(&bytes);
+    let entries = parse_committed(committed)?;
+    if let Some(prev) = entries.iter().rev().find(|e| e.id == entry.id) {
+        return log_line_already_there(prev, entry);
+    }
+    if committed.len() != bytes.len() {
+        file.set_len(committed.len() as u64)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| Error::Io(e.to_string()))?;
+    }
+    file.seek(SeekFrom::Start(committed.len() as u64))
+        .and_then(|_| file.write_all(entry.line().as_bytes()))
+        .and_then(|()| file.sync_data())
+        .map_err(|e| Error::Io(e.to_string()))?;
+    Ok(true)
+}
+
+fn log_line_already_there(prev: &crate::log::Entry, entry: &crate::log::Entry) -> Result<bool> {
+    if prev.digest == entry.digest && prev.unix_time == entry.unix_time {
+        return Ok(false);
+    }
+    Err(Error::Io(format!(
+        "log: {} is already logged with different fields",
+        entry.id
+    )))
+}
+
+fn parse_committed(bytes: &[u8]) -> Result<Vec<crate::log::Entry>> {
+    let text = std::str::from_utf8(crate::log::committed_prefix(bytes))
+        .map_err(|_| Error::Io("log: not utf-8".into()))?;
+    crate::log::parse_entries(text)
+}
+
+fn read_to_end(file: &mut fs::File) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::Io(e.to_string()))?;
+    Ok(bytes)
+}
+
+fn read_store_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_nofollow(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular(path));
+    }
+    read_to_end(&mut file)
+}
+
+fn open_nofollow(path: &Path) -> Result<fs::File> {
+    open_nofollow_io(path).map_err(|e| map_open_err(path, e))
+}
+
+fn open_nofollow_io(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn open_rw_create(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| map_open_err(path, e))
+}
+
+fn map_open_err(path: &Path, err: std::io::Error) -> Error {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        Error::NotFound(path.display().to_string())
+    } else if err.raw_os_error() == Some(libc::ELOOP) {
+        not_regular(path)
+    } else {
+        Error::Io(format!("{}: {err}", path.display()))
+    }
+}
+
+fn create_new_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn unique_tmp(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = dest
+        .file_name()
+        .map(|file| file.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("deedar"));
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    dest.with_file_name(name)
+}
+
+fn create_unique_file(dest: &Path) -> Result<(PathBuf, fs::File)> {
+    for _ in 0..8 {
+        let tmp = unique_tmp(dest);
+        match create_new_nofollow(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(format!("{}: {e}", tmp.display()))),
+        }
+    }
+    Err(Error::Io(format!(
+        "{}: could not create a temporary file",
+        dest.display()
+    )))
 }
 
 /// Whether `dir` is absent or holds no entries.
@@ -1980,10 +2400,11 @@ pub(crate) struct SupersedesLink {
 /// Read `{id}.supersedes`. The first line is the accession. A second line, when
 /// present, is the `sha256:` digest that accession was bound to.
 pub(crate) fn read_supersedes(path: &Path) -> Result<Option<SupersedesLink>> {
-    if !path.exists() {
+    let Some(raw) = crate::receipt::read_regular_opt(path)? else {
         return Ok(None);
-    }
-    let raw = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
+    };
+    let raw = String::from_utf8(raw)
+        .map_err(|_| Error::Evidence(format!("{}: not text", path.display())))?;
     let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
     let Some(id) = lines.next() else {
         return Ok(None);
@@ -2217,5 +2638,180 @@ mod tests {
         drop(holder);
         super::lock_exclusive_io(&contender, Duration::from_millis(100))
             .expect("contender acquires lock after release");
+    }
+
+    fn quote_create(id: &str, activity: Option<&str>) -> crate::CreateRequest {
+        crate::CreateRequest {
+            id: Some(deed::DeedId::parse(id).expect("id")),
+            name: id.into(),
+            sources: Vec::new(),
+            agent_id: "scale".into(),
+            activity_id: activity.map(str::to_string),
+            grants: Vec::new(),
+            body: deed::Body::Quote {
+                edition: "ed".into(),
+                start: 0,
+                end: 4,
+                excerpt: id.into(),
+                urls: vec!["https://example.invalid/a".into()],
+            },
+            supersedes: None,
+        }
+    }
+
+    /// A crash can leave a partial line after the last newline. Readers drop
+    /// it, and the next append cuts it off instead of gluing a new entry on.
+    #[test]
+    fn a_torn_log_tail_is_dropped_and_not_glued_to_the_next_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = super::FsStore::open(dir.path()).expect("open");
+        store
+            .create(quote_create("deed-quote-kept", None))
+            .expect("create");
+        let log_path = dir.path().join("log");
+        let mut raw = std::fs::read(&log_path).expect("log");
+        assert!(raw.ends_with(b"\n"), "a committed entry ends in newline");
+        raw.extend_from_slice(b"deed-quote-torn\tsha256:abcd");
+        std::fs::write(&log_path, &raw).expect("tear the log");
+
+        let entries = store.log_entries().expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "deed-quote-kept");
+
+        store
+            .create(quote_create("deed-quote-next", Some("ticket-9")))
+            .expect("append after the tear");
+        let text = std::fs::read_to_string(&log_path).expect("log text");
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains("torn"), "{text}");
+        let entries = store.log_entries().expect("entries after append");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].id, "deed-quote-next");
+        assert_eq!(
+            store
+                .id_at_log_index(1)
+                .expect("ticket")
+                .expect("present")
+                .as_str(),
+            "deed-quote-next"
+        );
+        let by_ticket = store.deeds_for_activity("ticket-9").expect("activity");
+        assert_eq!(by_ticket.len(), 1);
+        assert_eq!(by_ticket[0].id.as_str(), "deed-quote-next");
+    }
+
+    /// The same accession is one log line. A second identical append does not
+    /// grow the tree, and a different digest is refused.
+    #[test]
+    fn a_log_line_is_not_appended_twice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = super::FsStore::open(dir.path()).expect("open");
+        let (deed, evidence) = store
+            .create(quote_create("deed-quote-once", None))
+            .expect("create");
+        store
+            .append_log(&deed, evidence.unix_time)
+            .expect("identical append");
+        assert_eq!(store.log_entries().expect("log").len(), 1);
+        let err = store
+            .append_log(&deed, evidence.unix_time.wrapping_add(1))
+            .expect_err("a different time was appended");
+        assert!(format!("{err}").contains("already logged"), "{err}");
+        assert_eq!(store.log_entries().expect("log").len(), 1);
+        let digest = crate::digest::deed_digest(&deed);
+        assert_eq!(
+            store
+                .logged_id_for_digest(&digest)
+                .expect("lookup")
+                .expect("id"),
+            deed.id
+        );
+    }
+
+    /// A symlink in the store is not a deed, a tombstone, or a blob.
+    #[test]
+    fn a_symlink_in_the_store_is_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = super::FsStore::open(dir.path()).expect("open");
+        let (deed, _) = store
+            .create(quote_create("deed-quote-real", None))
+            .expect("create");
+        let deeds = dir.path().join("deeds");
+        std::os::unix::fs::symlink("deed-quote-real.cap", deeds.join("deed-quote-evil.cap"))
+            .expect("symlink cap");
+        let err = store
+            .get(&deed::DeedId::parse("deed-quote-evil").expect("id"))
+            .expect_err("followed a cap symlink");
+        assert!(format!("{err}").contains("not a regular file"), "{err}");
+
+        std::os::unix::fs::symlink("deed-quote-real.cap", deeds.join("deed-quote-real.tomb"))
+            .expect("symlink tomb");
+        let err = store.get(&deed.id).expect_err("symlink tomb hid the deed");
+        assert!(
+            !matches!(err, deed::Error::Tombstoned(_)),
+            "a symlink tombstone counted as a deletion: {err}"
+        );
+        assert!(format!("{err}").contains("not a regular file"), "{err}");
+        std::fs::remove_file(deeds.join("deed-quote-real.tomb")).expect("remove tomb link");
+
+        let aside = dir.path().join("aside");
+        std::fs::write(&aside, b"blob-bytes").expect("aside");
+        let digest = "ab".repeat(32);
+        let blob = dir.path().join("bytes").join(&digest);
+        std::os::unix::fs::symlink(&aside, &blob).expect("symlink blob");
+        let err = store
+            .verify_blob(&digest)
+            .expect_err("followed a blob symlink");
+        assert!(format!("{err}").contains("not a regular file"), "{err}");
+        assert_eq!(std::fs::read(&aside).expect("aside"), b"blob-bytes");
+    }
+
+    /// `O_EXCL|O_NOFOLLOW` does not write through a symlink planted at the
+    /// temporary name.
+    #[test]
+    fn a_symlink_temporary_file_is_not_written_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"secret").expect("target");
+        let trap = dir.path().join("trap");
+        std::os::unix::fs::symlink(&target, &trap).expect("trap");
+        let err = super::create_new_nofollow(&trap).expect_err("opened a symlink");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).expect("target"), b"secret");
+    }
+
+    /// Two processes minting at once each land once. The store lock covers
+    /// the check and the append.
+    #[test]
+    fn concurrent_creates_append_one_line_each() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _warm = super::FsStore::open(dir.path()).expect("warm open");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let path = dir.path().to_path_buf();
+            handles.push(thread::spawn(move || {
+                let mut store = super::FsStore::open(&path).expect("open");
+                store
+                    .create(quote_create(&format!("deed-quote-c{i}"), None))
+                    .expect("create");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread");
+        }
+        let store = super::FsStore::open(dir.path()).expect("reopen");
+        let mut ids: Vec<_> = store
+            .log_entries()
+            .expect("log")
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            (0..8)
+                .map(|i| format!("deed-quote-c{i}"))
+                .collect::<Vec<_>>()
+        );
     }
 }

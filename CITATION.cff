@@ -10,7 +10,7 @@ authors:
     alias: HaoZeke
 license: MIT
 repository-code: "https://github.com/leidarljos/deedar"
-version: "0.8.2"
+version: "0.9.0"
 keywords:
   - deed
   - content-addressed-store

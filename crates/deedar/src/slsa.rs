@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -114,6 +114,70 @@ pub struct InTotoStatement {
     pub subject: Vec<InTotoSubject>,
     pub predicate_type: String,
     pub predicate: SlsaProvenanceV1,
+}
+
+impl InTotoStatement {
+    /// Whether this statement is SLSA Provenance v1 for `deed_id` at `digest`.
+    ///
+    /// `digest` is `sha256:` plus 64 hex digits, or the 64 hex digits alone.
+    /// A second subject with the same name is refused: two digests for one
+    /// deed are not one claim.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the type, the subject, or `externalParameters.deedId` does
+    /// not name that deed and digest.
+    pub fn binds_deed(&self, deed_id: &str, digest: &str) -> Result<()> {
+        if self.statement_type != IN_TOTO_STATEMENT_V1 {
+            return Err(Error::Evidence(
+                "slsa: statement type is not in-toto v1".into(),
+            ));
+        }
+        if self.predicate_type != SLSA_PROVENANCE_V1 {
+            return Err(Error::Evidence(
+                "slsa: predicate type is not SLSA provenance v1".into(),
+            ));
+        }
+        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+        if !crate::fs::is_sha256_hex(hex) {
+            return Err(Error::Evidence(format!("slsa: digest {digest:?}")));
+        }
+        let mut found = false;
+        for subject in &self.subject {
+            if subject.name != deed_id {
+                continue;
+            }
+            if found {
+                return Err(Error::Evidence(format!(
+                    "slsa: {deed_id} is named by more than one subject"
+                )));
+            }
+            let got = subject.digest.get("sha256").map(String::as_str);
+            if got != Some(hex) {
+                return Err(Error::Evidence(format!(
+                    "slsa: {deed_id} digest: expected {hex}, found {got:?}"
+                )));
+            }
+            found = true;
+        }
+        if !found {
+            return Err(Error::Evidence(format!("slsa: no subject named {deed_id}")));
+        }
+        if let Some(claimed) = self
+            .predicate
+            .build_definition
+            .external_parameters
+            .get("deedId")
+            .and_then(|value| value.as_str())
+        {
+            if claimed != deed_id {
+                return Err(Error::Evidence(format!(
+                    "slsa: externalParameters.deedId is {claimed}, not {deed_id}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Official DSSE v1 Pre-Authentication Encoding (PAE):
@@ -294,7 +358,7 @@ pub fn verify_dsse_threshold(
         if let Some(k) = hinted {
             if accepted_keys.contains(&k) {
                 if let Ok(vk) = VerifyingKey::from_bytes(&k) {
-                    if vk.verify(&pae, &sig).is_ok() {
+                    if vk.verify_strict(&pae, &sig).is_ok() {
                         matched.insert(k);
                     }
                 }
@@ -302,7 +366,7 @@ pub fn verify_dsse_threshold(
         } else {
             for &k in accepted_keys {
                 if let Ok(vk) = VerifyingKey::from_bytes(&k) {
-                    if vk.verify(&pae, &sig).is_ok() {
+                    if vk.verify_strict(&pae, &sig).is_ok() {
                         matched.insert(k);
                         break;
                     }
@@ -395,5 +459,18 @@ mod tests {
         assert_eq!(verified.verified_signers.len(), 2);
         let roundtrip: InTotoStatement = serde_json::from_slice(&verified.payload).unwrap();
         assert_eq!(roundtrip, stmt);
+        roundtrip
+            .binds_deed(
+                deed.id.as_str(),
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .expect("statement binds the deed");
+        let err = roundtrip
+            .binds_deed(
+                deed.id.as_str(),
+                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            )
+            .expect_err("a different digest bound");
+        assert!(format!("{err}").contains("digest"), "{err}");
     }
 }

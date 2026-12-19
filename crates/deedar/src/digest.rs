@@ -25,6 +25,11 @@ pub fn resolve(store: &FsStore, raw: &str) -> Result<DeedId> {
     if !is_sha256_addr(raw) {
         return Err(Error::InvalidId(raw.into()));
     }
+    // A logged digest is one row in the cached tree. The shelf is for a
+    // product path and for a deed the log has not caught up to.
+    if let Some(id) = store.logged_id_for_digest(raw)? {
+        return Ok(id);
+    }
     let idx = store.cached_digest_index()?;
     if let Some(ids) = idx.by_digest.get(raw) {
         for id in ids.iter().rev() {

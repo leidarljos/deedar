@@ -110,7 +110,7 @@ text, which can differ from this tree's, including the ``list`` flags.
 .. code:: console
 
    $ deedar --version
-   deedar 0.8.2
+   deedar 0.9.0
    $ deedar --help
    usage: deedar [--url FILE] create|get|list|trail|evidence|delete|leave|timestamp|current|log|export|import|check|vouch|checkpoint|cosign|verify-checkpoint|check-equivocation|attest|verify-dsse|lineage|migrate|host|url
    deedar --help            this page

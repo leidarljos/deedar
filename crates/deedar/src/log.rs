@@ -157,6 +157,37 @@ pub fn hex(bytes: &[u8]) -> String {
     rfc9162::hex(bytes)
 }
 
+/// Bytes of the log that end on a committed entry.
+///
+/// A writer finishes an entry with `\n` in the same write. A crash can leave
+/// a partial line after the last newline. That tail is not an entry: keeping
+/// it would make the next append glue onto it, and parsing it would refuse
+/// the whole log. The prefix through the last newline is what readers trust.
+/// An empty slice means nothing committed is left.
+#[must_use]
+pub fn committed_prefix(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return bytes;
+    }
+    match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(at) => &bytes[..=at],
+        None => &[],
+    }
+}
+
+/// Parse a committed log. Empty lines are ignored. A line that is not an
+/// entry is an error: nothing in the committed prefix is skipped.
+///
+/// # Errors
+///
+/// Fails when a non-empty line is not three tab-separated fields.
+pub fn parse_entries(text: &str) -> Result<Vec<Entry>> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(Entry::parse)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +206,21 @@ mod tests {
         assert!(Entry::parse("two\tfields\n").is_err());
         assert!(Entry::parse("a\tb\tnot-a-time\n").is_err());
         assert!(Entry::parse("a\tb\t1\tc\n").is_err());
+    }
+
+    /// A crash after a finished entry leaves a partial line with no newline.
+    /// That tail is not part of the log. A file of only a partial line is empty.
+    #[test]
+    fn a_torn_tail_is_not_a_committed_entry() {
+        let raw = b"deed-quote-a\tsha256:ab\t1\ndeed-quote-torn\tsha256:cd";
+        let kept = committed_prefix(raw);
+        let text = std::str::from_utf8(kept).expect("utf-8");
+        let entries = parse_entries(text).expect("committed lines");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "deed-quote-a");
+        assert!(committed_prefix(b"no newline at all").is_empty());
+        let whole = b"deed-quote-a\tsha256:ab\t1\n";
+        assert_eq!(committed_prefix(whole), whole);
     }
 
     fn proof(text: &str) -> Vec<[u8; 32]> {

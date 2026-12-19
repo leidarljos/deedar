@@ -173,35 +173,39 @@ impl FsStore {
         same_as_checked(&bag, &checked, &accept, &root)?;
         self.admit_head(&checked, unsigned)?;
 
-        let plan = self.plan_import(&bag)?;
-        // The warning is printed once the bag can be held. A later failure
-        // would otherwise say the deeds were imported when they were not.
-        if unsigned == UnsignedHead::Allow
-            && !checked.head_accepted
-            && self.policy().demand == crate::attest::Demand::Required
-        {
-            eprintln!(
-                "deedar: warning: {} says attestation = required, and this handover's head is \
-                 not signed by a key it lists; the deeds were imported anyway",
-                self.dir().join("layout").display()
-            );
-        }
-        for (path, bytes) in &plan.files {
-            atomic_write(path, bytes)?;
-        }
-        if !plan.files.is_empty() {
-            self.invalidate_shelf_snapshot();
-            self.bump_epoch();
-        }
-        // The log goes last, as it does for a create: an entry never names a
-        // deed this store failed to write.
-        for (deed, unix_time) in &plan.log {
-            self.append_log(deed, *unix_time)?;
-        }
+        let checked_head = checked.head_accepted;
+        let imported = self.with_store_lock(|| {
+            let plan = self.plan_import(&bag)?;
+            // The warning is printed once the bag can be held. A later failure
+            // would otherwise say the deeds were imported when they were not.
+            if unsigned == UnsignedHead::Allow
+                && !checked_head
+                && self.policy().demand == crate::attest::Demand::Required
+            {
+                eprintln!(
+                    "deedar: warning: {} says attestation = required, and this handover's head is \
+                     not signed by a key it lists; the deeds were imported anyway",
+                    self.dir().join("layout").display()
+                );
+            }
+            for (path, bytes) in &plan.files {
+                atomic_write(path, bytes)?;
+            }
+            if !plan.files.is_empty() {
+                self.invalidate_shelf_snapshot();
+                self.bump_epoch();
+            }
+            // The log goes last, as it does for a create: an entry never names a
+            // deed this store failed to write.
+            for (deed, unix_time) in &plan.log {
+                self.append_log(deed, *unix_time)?;
+            }
+            Ok((plan.deeds, plan.log.len()))
+        })?;
         Ok(Imported {
             checked,
-            deeds: plan.deeds,
-            logged: plan.log.len(),
+            deeds: imported.0,
+            logged: imported.1,
         })
     }
 

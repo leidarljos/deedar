@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -208,12 +208,15 @@ impl Checkpoint {
     }
 
     /// Convert into a `log::Head` for interoperability with RFC 9162 bridges.
+    ///
+    /// `None` when `size` does not fit `usize` on this host. Saturating to
+    /// `usize::MAX` would make two different trees look like one size.
     #[must_use]
-    pub fn as_head(&self) -> Head {
-        Head {
-            size: usize::try_from(self.size).unwrap_or(usize::MAX),
+    pub fn as_head(&self) -> Option<Head> {
+        Some(Head {
+            size: usize::try_from(self.size).ok()?,
             root: log::hex(&self.root_hash),
-        }
+        })
     }
 }
 
@@ -353,7 +356,9 @@ pub fn verify_checkpoint(
                     continue;
                 }
                 if let Ok(vk) = VerifyingKey::from_bytes(wkey) {
-                    if vk.verify(&msg, &Signature::from_bytes(&raw_sig)).is_ok()
+                    if vk
+                        .verify_strict(&msg, &Signature::from_bytes(&raw_sig))
+                        .is_ok()
                         && verified_witness_keys.insert(*wkey)
                     {
                         verified_witnesses.push((wname.clone(), ts));
@@ -370,7 +375,7 @@ pub fn verify_checkpoint(
                 }
                 if let Ok(vk) = VerifyingKey::from_bytes(lkey) {
                     if vk
-                        .verify(body.as_bytes(), &Signature::from_bytes(&raw_sig))
+                        .verify_strict(body.as_bytes(), &Signature::from_bytes(&raw_sig))
                         .is_ok()
                         && verified_log_keys.insert(*lkey)
                     {
@@ -381,7 +386,7 @@ pub fn verify_checkpoint(
         }
     }
 
-    if !log_keys.is_empty() && verified_log_signers.is_empty() {
+    if verified_log_signers.is_empty() {
         return Err(Error::Evidence(
             "checkpoint: no valid signature from a trusted log key".into(),
         ));
@@ -480,8 +485,18 @@ pub fn detect_equivocation(
         };
     };
 
-    let from_usize = usize::try_from(smaller.size).unwrap_or(usize::MAX);
-    let to_usize = usize::try_from(larger.size).unwrap_or(usize::MAX);
+    let (Ok(from_usize), Ok(to_usize)) =
+        (usize::try_from(smaller.size), usize::try_from(larger.size))
+    else {
+        return EquivocationVerdict::Equivocation {
+            origin: a.origin.clone(),
+            reason: "tree size does not fit this host, so consistency cannot be checked".into(),
+            size_a: a.size,
+            root_a,
+            size_b: b.size,
+            root_b,
+        };
+    };
     if bridge.from.size != from_usize
         || bridge.to.size != to_usize
         || bridge.from.root != small_root
@@ -579,7 +594,7 @@ pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
                 return None;
             }
             let n = (a << 18) | (b << 12);
@@ -589,6 +604,9 @@ pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
                 return None;
             }
             let c = val(chunk[2])?;
+            if c & 0x03 != 0 {
+                return None;
+            }
             let n = (a << 18) | (b << 12) | (c << 6);
             out.push(((n >> 16) & 0xff) as u8);
             out.push(((n >> 8) & 0xff) as u8);
@@ -652,6 +670,22 @@ mod tests {
         )
         .unwrap();
         assert!(verify_checkpoint(&dup, &log_keys, &witness_keys, 2).is_err());
+
+        // No trusted log key is not a successful verification, even when the
+        // witness quorum is zero and the note carries a signature.
+        let err = verify_checkpoint(&parsed, &[], &witness_keys, 0).expect_err("empty log keys");
+        assert!(format!("{err}").contains("no valid signature"), "{err}");
+        // Quorum 0 still accepts a verified log signature. That is the
+        // command-line default when the caller did not ask for witnesses.
+        assert!(verify_checkpoint(&parsed, &log_keys, &[], 0).is_ok());
+    }
+
+    #[test]
+    fn base64_rejects_nonzero_unused_padding_bits() {
+        assert_eq!(b64_decode("AA==").as_deref(), Some(&[0u8][..]));
+        assert!(b64_decode("AB==").is_none(), "unused bits in one-byte form");
+        assert_eq!(b64_decode("AAA=").as_deref(), Some(&[0u8, 0u8][..]));
+        assert!(b64_decode("AAB=").is_none(), "unused bits in two-byte form");
     }
 
     #[test]

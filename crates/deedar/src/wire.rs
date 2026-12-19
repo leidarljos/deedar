@@ -65,7 +65,10 @@ fn capnp_err(e: impl std::fmt::Display) -> Error {
 
 fn reader_options() -> ReaderOptions {
     let mut opts = ReaderOptions::new();
-    opts.traversal_limit_in_words(Some(64 * 1024 * 1024));
+    // 8 Mi words is 64 MiB of decoded structure, enough for a deed frame and
+    // short of a multi-hundred-megabyte traversal bomb.
+    opts.traversal_limit_in_words(Some(8 * 1024 * 1024));
+    opts.nesting_limit(32);
     opts
 }
 
@@ -956,10 +959,16 @@ fn unwrap(bytes: &[u8]) -> Result<(u32, &[u8])> {
     }
     let rev = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    if bytes.len() < 16 + n {
+    let Some(end) = 16usize.checked_add(n) else {
+        return Err(Error::Decode("truncated".into()));
+    };
+    if bytes.len() < end {
         return Err(Error::Decode("truncated".into()));
     }
-    Ok((rev, &bytes[16..16 + n]))
+    if bytes.len() != end {
+        return Err(Error::Decode("trailing".into()));
+    }
+    Ok((rev, &bytes[16..end]))
 }
 
 // --- Legacy revision 1 decoder & canonical deed_bytes() ---
@@ -1004,8 +1013,8 @@ fn decode_response_legacy(p: &[u8]) -> Result<Response> {
         }
         OP_EVIDENCE_OK => Ok(Response::Evidence(take_evidence(rest)?.0)),
         OP_DEEDS => {
-            let n = take_u32(rest)?;
-            rest = &rest[4..];
+            let (n, next) = take_count(rest)?;
+            rest = next;
             let mut out = Vec::new();
             for _ in 0..n {
                 let (d, r) = take_deed(rest)?;
@@ -1060,11 +1069,27 @@ fn take_f64(p: &[u8]) -> Result<(f64, &[u8])> {
 
 fn take_str(p: &[u8]) -> Result<(String, &[u8])> {
     let n = take_u32(p)? as usize;
-    if p.len() < 4 + n {
+    let Some(end) = 4usize.checked_add(n) else {
+        return Err(Error::Decode("text".into()));
+    };
+    if p.len() < end {
         return Err(Error::Decode("text".into()));
     }
-    let s = std::str::from_utf8(&p[4..4 + n]).map_err(|e| Error::Decode(e.to_string()))?;
-    Ok((s.to_string(), &p[4 + n..]))
+    let s = std::str::from_utf8(&p[4..end]).map_err(|e| Error::Decode(e.to_string()))?;
+    Ok((s.to_string(), &p[end..]))
+}
+
+/// A counted run of items. `n` cannot exceed the bytes still in the frame,
+/// so a hostile length cannot walk longer than the frame itself.
+fn take_count(p: &[u8]) -> Result<(usize, &[u8])> {
+    let n = take_u32(p)? as usize;
+    let Some(rest) = p.get(4..) else {
+        return Err(Error::Decode("count".into()));
+    };
+    if n > rest.len() {
+        return Err(Error::Decode("count exceeds remaining bytes".into()));
+    }
+    Ok((n, rest))
 }
 
 fn take_create(mut p: &[u8]) -> Result<CreateRequest> {
@@ -1072,8 +1097,8 @@ fn take_create(mut p: &[u8]) -> Result<CreateRequest> {
     p = r;
     let (name, r) = take_str(p)?;
     p = r;
-    let n = take_u32(p)?;
-    p = &p[4..];
+    let (n, next) = take_count(p)?;
+    p = next;
     let mut sources = Vec::new();
     for _ in 0..n {
         let (s, r) = take_source(p)?;
@@ -1084,8 +1109,8 @@ fn take_create(mut p: &[u8]) -> Result<CreateRequest> {
     p = r;
     let (act, r) = take_str(p)?;
     p = r;
-    let ng = take_u32(p)?;
-    p = &p[4..];
+    let (ng, next) = take_count(p)?;
+    p = next;
     let mut grants = Vec::new();
     for _ in 0..ng {
         let (g, r) = take_grant(p)?;
@@ -1392,8 +1417,7 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
         }
         1 => {
             let (title, r) = take_str(p)?;
-            let n = take_u32(r)?;
-            let mut r = &r[4..];
+            let (n, mut r) = take_count(r)?;
             let mut members = Vec::new();
             for _ in 0..n {
                 let (s, nr) = take_str(r)?;
@@ -1407,8 +1431,7 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
             let (start, r) = take_u64(r)?;
             let (end, r) = take_u64(r)?;
             let (excerpt, r) = take_str(r)?;
-            let n = take_u32(r)?;
-            let mut r = &r[4..];
+            let (n, mut r) = take_count(r)?;
             let mut urls = Vec::new();
             for _ in 0..n {
                 let (u, nr) = take_str(r)?;
@@ -1428,16 +1451,15 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
         }
         3 => {
             let (tree, r) = take_str(p)?;
-            let n = take_u32(r)?;
-            let mut r = &r[4..];
+            let (n, mut r) = take_count(r)?;
             let mut diffs = Vec::new();
             for _ in 0..n {
                 let (s, nr) = take_str(r)?;
                 diffs.push(PathBuf::from(s));
                 r = nr;
             }
-            let nf = take_u32(r)?;
-            r = &r[4..];
+            let (nf, next) = take_count(r)?;
+            r = next;
             let mut functionaries = Vec::new();
             for _ in 0..nf {
                 let (s, nr) = take_str(r)?;
@@ -1473,8 +1495,7 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
             ))
         }
         5 => {
-            let n = take_u32(p)?;
-            let mut r = &p[4..];
+            let (n, mut r) = take_count(p)?;
             let mut sources = Vec::new();
             for _ in 0..n {
                 let (s, nr) = take_str(r)?;
@@ -1509,8 +1530,7 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
         }
         7 => {
             let (blank, r) = take_str(p)?;
-            let n = take_u32(r)?;
-            let mut r = &r[4..];
+            let (n, mut r) = take_count(r)?;
             let mut fields = Vec::new();
             for _ in 0..n {
                 let (name, nr) = take_str(r)?;
@@ -1529,8 +1549,7 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
             ))
         }
         8 => {
-            let n = take_u32(p)?;
-            let mut r = &p[4..];
+            let (n, mut r) = take_count(p)?;
             let mut measures = Vec::new();
             for _ in 0..n {
                 let (name, nr) = take_str(r)?;
@@ -1541,8 +1560,7 @@ fn take_body(mut p: &[u8]) -> Result<(Body, &[u8])> {
             Ok((Body::Table { measures }, r))
         }
         9 => {
-            let n = take_u32(p)?;
-            let mut r = &p[4..];
+            let (n, mut r) = take_count(p)?;
             let mut steps = Vec::new();
             for _ in 0..n {
                 let (text, nr) = take_str(r)?;
@@ -1610,16 +1628,16 @@ fn take_deed(mut p: &[u8]) -> Result<(Deed, &[u8])> {
     p = r;
     let (name, r) = take_str(p)?;
     p = r;
-    let n = take_u32(p)?;
-    p = &p[4..];
+    let (n, next) = take_count(p)?;
+    p = next;
     let mut paths = Vec::new();
     for _ in 0..n {
         let (s, r) = take_str(p)?;
         paths.push(PathBuf::from(s));
         p = r;
     }
-    let ns = take_u32(p)?;
-    p = &p[4..];
+    let (ns, next) = take_count(p)?;
+    p = next;
     let mut sources = Vec::new();
     for _ in 0..ns {
         let (s, r) = take_source(p)?;
@@ -1628,8 +1646,8 @@ fn take_deed(mut p: &[u8]) -> Result<(Deed, &[u8])> {
     }
     let (produced_by, r) = take_produced(p)?;
     p = r;
-    let ng = take_u32(p)?;
-    p = &p[4..];
+    let (ng, next) = take_count(p)?;
+    p = next;
     let mut grants = Vec::new();
     for _ in 0..ng {
         let (g, r) = take_grant(p)?;
@@ -1660,8 +1678,8 @@ fn take_evidence(mut p: &[u8]) -> Result<(Evidence, &[u8])> {
     p = r;
     let (produced_by, r) = take_produced(p)?;
     p = r;
-    let n = take_u32(p)?;
-    p = &p[4..];
+    let (n, next) = take_count(p)?;
+    p = next;
     let mut grants = Vec::new();
     for _ in 0..n {
         let (g, r) = take_grant(p)?;
@@ -1877,6 +1895,24 @@ mod tests {
         match decode_response(&frame).unwrap() {
             Response::Deed(got) => assert_eq!(got, deed),
             _ => panic!("expected legacy Response::Deed"),
+        }
+    }
+
+    #[test]
+    fn a_frame_with_trailing_bytes_or_a_huge_count_is_refused() {
+        let frame = encode_response(&Response::Ok).unwrap();
+        let mut extra = frame.clone();
+        extra.push(0);
+        match decode_response(&extra) {
+            Err(err) => assert!(err.to_string().contains("trailing"), "{err}"),
+            Ok(_) => panic!("trailing bytes were accepted"),
+        }
+
+        let mut hostile = vec![OP_DEEDS];
+        hostile.extend_from_slice(&u32::MAX.to_le_bytes());
+        match decode_response_legacy(&hostile) {
+            Err(err) => assert!(err.to_string().contains("count"), "{err}"),
+            Ok(_) => panic!("a huge count was accepted"),
         }
     }
 }

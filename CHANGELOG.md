@@ -4,6 +4,20 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.9.0 (2026-12-18)
+
+### Features
+
+- `deedar list` supports `--limit N` and `--since ID` (with unique accession prefix resolution) and refuses blank, zero, oversized, tombstoned, or repeated filter flags consistently.
+
+### Fixes
+
+- Truncate uncommitted crash tails in the Merkle log under exclusive lock and ignore torn tails on read.
+- Open store files, tombstones, keys, and blobs with `O_NOFOLLOW` and create temp files with `O_CREAT|O_EXCL|O_NOFOLLOW` to prevent symlink attacks.
+- Answer logged `sha256:` digest lookups directly from the cached Merkle `LogTree::by_digest` index and serialize create/delete/import/backfill under `LOCK` + log lock.
+- Harden wire/receipt/vouch/witness/SLSA/MCP edge cases.
+
+
 ## 0.8.2 (2026-12-16)
 
 ### Fixes

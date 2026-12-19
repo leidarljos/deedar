@@ -23,7 +23,7 @@
 # import versions
 # cog.out(f"This site documents deedar {versions.version()}.\n")
 # ]]]
-This site documents deedar 0.8.2.
+This site documents deedar 0.9.0.
 # [[[end]]]
 
 * Why

@@ -69,21 +69,25 @@ impl FsStore {
         let Some(next) = read_successor(&self.successor_path(id))? else {
             return Ok(None);
         };
-        if self.tomb_path(&next).exists() || !self.deed_path(&next).exists() {
+        if regular_here(&self.tomb_path(&next))? {
             return Ok(None);
         }
-        Ok(Some(next))
+        if regular_here(&self.deed_path(&next))? {
+            Ok(Some(next))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn record_supersedes(&self, new: &DeedId, prior: &DeedId) -> Result<()> {
         if new == prior {
             return Err(Error::InvalidBody("supersedes self".into()));
         }
-        if !self.deed_path(prior).exists() {
+        if !regular_here(&self.deed_path(prior))? {
             return Err(Error::NotFound(prior.to_string()));
         }
         let successor = self.successor_path(prior);
-        if successor.exists() {
+        if regular_here(&successor)? {
             return Err(Error::Frozen(prior.to_string()));
         }
         atomic_write(&self.supersedes_path(new), format!("{prior}\n").as_bytes())?;
@@ -111,20 +115,20 @@ impl FsStore {
             fs::read_dir(self.dir().join("deeds")).map_err(|e| Error::Io(e.to_string()))?;
         for entry in entries {
             let path = entry.map_err(|e| Error::Io(e.to_string()))?.path();
-            if !path.is_file() {
-                continue;
-            }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             let Some(raw) = name.strip_suffix(".supersedes") else {
                 continue;
             };
+            if !regular_here(&path)? {
+                continue;
+            }
             // A name that is not an accession is not an edge.
             let Ok(next) = DeedId::parse(raw) else {
                 continue;
             };
-            if self.tomb_path(&next).exists() || !self.deed_path(&next).exists() {
+            if regular_here(&self.tomb_path(&next))? || !regular_here(&self.deed_path(&next))? {
                 continue;
             }
             let Some(link) = crate::fs::read_supersedes(&path)? else {
@@ -138,14 +142,42 @@ impl FsStore {
     }
 }
 
-fn read_successor(path: &std::path::Path) -> Result<Option<DeedId>> {
-    if !path.exists() {
-        return Ok(None);
+fn regular_here(path: &std::path::Path) -> Result<bool> {
+    match crate::fs::file_kind(path)? {
+        crate::fs::FileKind::Regular => Ok(true),
+        crate::fs::FileKind::Absent => Ok(false),
+        crate::fs::FileKind::Other => {
+            Err(Error::Io(format!("{}: not a regular file", path.display())))
+        }
     }
-    let raw = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
-    let id = raw.trim();
-    if id.is_empty() {
+}
+
+fn read_successor(path: &std::path::Path) -> Result<Option<DeedId>> {
+    let Some(raw) = crate::receipt::read_regular_opt(path)? else {
         return Ok(None);
+    };
+    let text = String::from_utf8(raw)
+        .map_err(|_| Error::Evidence(format!("{}: not text", path.display())))?;
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(id) = lines.next() else {
+        return Ok(None);
+    };
+    if let Some(digest) = lines.next() {
+        let hex = digest.strip_prefix("sha256:").filter(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if hex.is_none() {
+            return Err(Error::Evidence(format!(
+                "{}: digest is not sha256",
+                path.display()
+            )));
+        }
+    }
+    if lines.next().is_some() {
+        return Err(Error::Evidence(format!(
+            "{}: expected an id and an optional digest",
+            path.display()
+        )));
     }
     Ok(Some(DeedId::parse(id)?))
 }

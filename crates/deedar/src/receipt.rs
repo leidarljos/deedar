@@ -74,12 +74,30 @@ impl Receipt {
                 return Err(Error::Evidence(format!("receipt: not a field: {line:?}")));
             };
             match key {
-                "id" => id = Some(value.to_string()),
-                "digest" => digest = Some(value.to_string()),
-                "time" => unix_time = Some(number(value, "time")?),
-                "index" => index = Some(number(value, "index")? as usize),
-                "size" => size = Some(number(value, "size")? as usize),
-                "root" => root = Some(value.to_string()),
+                "id" => set_once(&mut id, value.to_string(), "receipt: repeated field id")?,
+                "digest" => {
+                    set_once(
+                        &mut digest,
+                        value.to_string(),
+                        "receipt: repeated field digest",
+                    )?;
+                }
+                "time" => set_once(
+                    &mut unix_time,
+                    number(value, "time")?,
+                    "receipt: repeated field time",
+                )?,
+                "index" => set_once(
+                    &mut index,
+                    fit_usize(number(value, "index")?, "index")?,
+                    "receipt: repeated field index",
+                )?,
+                "size" => set_once(
+                    &mut size,
+                    fit_usize(number(value, "size")?, "size")?,
+                    "receipt: repeated field size",
+                )?,
+                "root" => set_once(&mut root, value.to_string(), "receipt: repeated field root")?,
                 "path" => path.push(
                     log::from_hex(value)
                         .ok_or_else(|| Error::Evidence(format!("receipt: path {value:?}")))?,
@@ -95,6 +113,15 @@ impl Receipt {
                     .into(),
             ));
         };
+        if !digest_is_sha256(&digest) {
+            return Err(Error::Evidence(format!("receipt: digest {digest:?}")));
+        }
+        if log::from_hex(&root).is_none() {
+            return Err(Error::Evidence(format!("receipt: root {root:?}")));
+        }
+        if size == 0 || index >= size {
+            return Err(Error::Evidence("receipt: index is outside the log".into()));
+        }
         Ok(Self {
             id,
             digest,
@@ -278,7 +305,7 @@ impl SignedHead {
         }
         Ok(Self {
             head: Head {
-                size: number(size, "size")? as usize,
+                size: fit_usize(number(size, "size")?, "size")?,
                 root: root.to_string(),
             },
             links,
@@ -306,8 +333,7 @@ impl SignedHead {
     /// this line names.
     fn covers(&self, head: &Head, links: Option<&str>) -> bool {
         ed25519_dalek::VerifyingKey::from_bytes(&self.signer).is_ok_and(|key| {
-            ed25519_dalek::Verifier::verify(
-                &key,
+            key.verify_strict(
                 &head_message(head, links),
                 &ed25519_dalek::Signature::from_bytes(&self.signature),
             )
@@ -420,8 +446,8 @@ impl Bridge {
                 return Err(Error::Evidence(format!("bridge: not a field: {line:?}")));
             };
             match key {
-                "from" => from = Some(head(value)?),
-                "to" => to = Some(head(value)?),
+                "from" => set_once(&mut from, head(value)?, "bridge: repeated field from")?,
+                "to" => set_once(&mut to, head(value)?, "bridge: repeated field to")?,
                 "path" => path.push(
                     log::from_hex(value)
                         .ok_or_else(|| Error::Evidence(format!("bridge: path {value:?}")))?,
@@ -484,9 +510,17 @@ pub fn kept_head(text: &str) -> Result<Head> {
     let mut root = None;
     for token in text.split_whitespace() {
         if let Some(value) = token.strip_prefix("size=") {
-            size = Some(number(value, "size")? as usize);
+            set_once(
+                &mut size,
+                fit_usize(number(value, "size")?, "size")?,
+                "kept head: repeated field size",
+            )?;
         } else if let Some(value) = token.strip_prefix("root=") {
-            root = Some(value.to_string());
+            set_once(
+                &mut root,
+                value.to_string(),
+                "kept head: repeated field root",
+            )?;
         }
     }
     match (size, root) {
@@ -1198,7 +1232,7 @@ fn head(value: &str) -> Result<Head> {
         return Err(Error::Evidence(format!("not a head: {value:?}")));
     };
     Ok(Head {
-        size: number(size, "size")? as usize,
+        size: fit_usize(number(size, "size")?, "size")?,
         root: root.to_string(),
     })
 }
@@ -1207,6 +1241,24 @@ fn number(value: &str, what: &str) -> Result<u64> {
     value
         .parse()
         .map_err(|_| Error::Evidence(format!("{what}: not a number: {value:?}")))
+}
+
+fn fit_usize(n: u64, what: &str) -> Result<usize> {
+    usize::try_from(n).map_err(|_| Error::Evidence(format!("{what}: {n} does not fit this host")))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, label: &str) -> Result<()> {
+    if slot.is_some() {
+        return Err(Error::Evidence(label.into()));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn digest_is_sha256(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(crate::fs::is_sha256_hex)
 }
 
 #[cfg(test)]
@@ -1309,6 +1361,12 @@ mod tests {
         assert!(format!("{err}").contains("rebuild the leaf"), "{err}");
         assert!(Receipt::parse("id").is_err());
         assert!(Receipt::parse("colour=blue\n").is_err());
+        let repeated = "id=deed-quote-a\nid=deed-quote-b\ndigest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ntime=1\nindex=0\nsize=1\nroot=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+        let err = Receipt::parse(repeated).expect_err("a repeated id parsed");
+        assert!(format!("{err}").contains("repeated field"), "{err}");
+        let outside = "id=deed-quote-a\ndigest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ntime=1\nindex=1\nsize=1\nroot=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+        let err = Receipt::parse(outside).expect_err("an index past the log parsed");
+        assert!(format!("{err}").contains("outside the log"), "{err}");
     }
 
     /// A grown log bridges to the kept head; a rewritten one does not.
