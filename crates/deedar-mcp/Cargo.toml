@@ -32,6 +32,9 @@ serde = { workspace = true }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # `tests/` is its own crate, so it does not see the binary's dependencies.
 deed.workspace = true

@@ -251,8 +251,9 @@ fn bad(e: impl std::fmt::Display) -> McpError {
 /// for some other accession, such as a source the trail could not read, is
 /// still that caller's miss, with the store's own line. Every other error
 /// is the store's fault.
-/// A bridge file is caller input. A symlink is not followed: the path they
-/// named is the file that is read.
+/// A bridge file is caller input. A symlink, fifo, or other non-regular file
+/// is refused without following it: on Unix the open uses `O_NOFOLLOW` and
+/// `O_NONBLOCK`, then checks `file.metadata()` on the open descriptor.
 fn read_bridge_file(path: &str) -> Result<String, McpError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
@@ -262,8 +263,42 @@ fn read_bridge_file(path: &str) -> Result<String, McpError> {
             None,
         ));
     }
-    std::fs::read_to_string(path)
-        .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(McpError::invalid_params(
+                format!("bridge at {path} is not a regular file"),
+                None,
+            ));
+        }
+        Err(_) => {
+            return Err(McpError::invalid_params(
+                format!("no bridge at {path}"),
+                None,
+            ));
+        }
+    };
+    let open_meta = file
+        .metadata()
+        .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
+    if !open_meta.file_type().is_file() {
+        return Err(McpError::invalid_params(
+            format!("bridge at {path} is not a regular file"),
+            None,
+        ));
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text)
+        .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
+    Ok(text)
 }
 
 fn tool_failure(

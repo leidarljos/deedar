@@ -412,6 +412,7 @@ dependencies = [
  "anyhow",
  "deedar",
  "deedar-deed",
+ "libc",
  "rmcp",
  "schemars",
  "serde",
