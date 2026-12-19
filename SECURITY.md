@@ -9,6 +9,7 @@ vulnerability in private.
 
 | Version | Supported |
 | --- | --- |
+| 0.9.x | Yes |
 | 0.8.x | Yes |
 | main | Yes |
 | older | No |
