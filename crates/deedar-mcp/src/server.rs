@@ -251,9 +251,13 @@ fn bad(e: impl std::fmt::Display) -> McpError {
 /// for some other accession, such as a source the trail could not read, is
 /// still that caller's miss, with the store's own line. Every other error
 /// is the store's fault.
+/// Upper bound on caller-supplied bridge files read by `read_bridge_file`.
+const MAX_BRIDGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// A bridge file is caller input. A symlink, fifo, or other non-regular file
 /// is refused without following it: on Unix the open uses `O_NOFOLLOW` and
-/// `O_NONBLOCK`, then checks `file.metadata()` on the open descriptor.
+/// `O_NONBLOCK`, then checks `file.metadata()` and a size bound on the open
+/// descriptor.
 fn read_bridge_file(path: &str) -> Result<String, McpError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
@@ -270,7 +274,7 @@ fn read_bridge_file(path: &str) -> Result<String, McpError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = match opts.open(path) {
+    let file = match opts.open(path) {
         Ok(file) => file,
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
@@ -295,10 +299,24 @@ fn read_bridge_file(path: &str) -> Result<String, McpError> {
             None,
         ));
     }
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut file, &mut text)
+    if open_meta.len() > MAX_BRIDGE_BYTES {
+        return Err(McpError::invalid_params(
+            format!("bridge at {path} exceeds {MAX_BRIDGE_BYTES} bytes"),
+            None,
+        ));
+    }
+    let mut bytes = Vec::with_capacity(open_meta.len().min(MAX_BRIDGE_BYTES) as usize);
+    let mut limited = std::io::Read::take(file, MAX_BRIDGE_BYTES + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes)
         .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))?;
-    Ok(text)
+    if bytes.len() as u64 > MAX_BRIDGE_BYTES {
+        return Err(McpError::invalid_params(
+            format!("bridge at {path} exceeds {MAX_BRIDGE_BYTES} bytes"),
+            None,
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| McpError::invalid_params(format!("no bridge at {path}"), None))
 }
 
 fn tool_failure(
