@@ -677,3 +677,134 @@ fn a_list_flag_refused_at_a_store_is_refused_the_same_at_a_missing_store() {
     }
     assert!(!at.exists(), "a refusal made the store");
 }
+
+/// A second `--kind`, `--agent` or `--text` is refused, equal values
+/// included. The line names the flag and says it takes one value.
+/// A first `--kind` that is not a kind is still that refusal.
+#[test]
+fn a_repeated_kind_agent_or_text_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let url = shelf(home);
+    let kind = once("--kind");
+    let agent = once("--agent");
+    let text = once("--text");
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "file", "--kind", "quote"],
+        &kind,
+    );
+    refused(
+        home,
+        &[
+            "--url", &url, "list", "--kind", "file", "--agent", "seat", "--kind", "quote",
+        ],
+        &kind,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "quote", "--kind", "quote"],
+        &kind,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "file", "--kind"],
+        &kind,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--agent", "seat", "--agent", "other"],
+        &agent,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--agent", "seat", "--agent", "seat"],
+        &agent,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--agent", "seat", "--agent"],
+        &agent,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--text", "log", "--text", "heat"],
+        &text,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--text", "log", "--text", "log"],
+        &text,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--text", "log", "--text"],
+        &text,
+    );
+    let kinds = "file set quote patch mailDraft clip page form table procedure event";
+    let bad_kind = format!("deedar: invalid kind: bogus; kinds: {kinds}; `deedar create --help`\n");
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "bogus", "--kind", "file"],
+        &bad_kind,
+    );
+}
+
+/// The same repeat is refused at a path with no store.
+/// Exit 1, one stderr line, empty stdout, and the path is not created.
+#[test]
+fn a_repeated_kind_agent_or_text_is_refused_at_a_missing_store() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let at = home.join("fresh");
+    let url = format!("file://{}", at.display());
+    let kind = once("--kind");
+    let agent = once("--agent");
+    let text = once("--text");
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "file", "--kind", "quote"],
+        &kind,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "quote", "--kind", "quote"],
+        &kind,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--kind", "file", "--kind"],
+        &kind,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--agent", "a", "--agent", "b"],
+        &agent,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--agent", "a", "--agent", "a"],
+        &agent,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--agent", "a", "--agent"],
+        &agent,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--text", "one", "--text", "two"],
+        &text,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--text", "one", "--text", "one"],
+        &text,
+    );
+    refused(
+        home,
+        &["--url", &url, "list", "--text", "one", "--text"],
+        &text,
+    );
+    assert!(!at.exists(), "a refusal made the store");
+}

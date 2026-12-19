@@ -1255,6 +1255,7 @@ fn verb_help(verb: &str) -> Option<&'static str> {
              --limit keeps the first N of the deeds that remain\n\
              an unknown or ambiguous id, or a limit that is not 1 or more, exits 1\n\
              a blank or repeated --since or --limit, or a limit that is too large, exits 1\n\
+             every flag takes one value, and a repeated one exits 1\n\
              a tombstoned accession exits 1, as `get` does\n\
              a store with no deeds prints nothing\n"
         }
@@ -2226,10 +2227,11 @@ fn format_one(d: &Deed) -> String {
 
 /// `deedar list [--kind K] [--agent A] [--text T] [--since ID] [--limit N]`.
 ///
-/// An omitted flag does not constrain. The `--kind`, `--agent` and `--text`
-/// flags that are set all have to match, and the rows stay in accession
-/// order. `--since` is applied before `--limit`. With neither of those two,
-/// the list is the one this command printed before.
+/// An omitted flag does not constrain. `--kind`, `--agent`, `--text`,
+/// `--since` and `--limit` each take one value. The `--kind`, `--agent`
+/// and `--text` flags that are set all have to match, and the rows stay
+/// in accession order. `--since` is applied before `--limit`. With
+/// neither of those two, the list is the one this command printed before.
 fn cmd_list(client: &mut Client, url: &str, args: &[String]) -> Result<String, String> {
     let query = parse_list_query(args)?;
     let since = match query.since {
@@ -2269,11 +2271,18 @@ fn parse_list_query(args: &[String]) -> Result<ListQuery, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--kind" => {
+                already_given(kind.is_some(), "--kind")?;
                 let raw = list_value(args, &mut i, "--kind")?;
                 kind = Some(Kind::parse(&raw).map_err(|_| kind_error(&raw))?);
             }
-            "--agent" => agent = Some(list_value(args, &mut i, "--agent")?),
-            "--text" => text = Some(list_value(args, &mut i, "--text")?),
+            "--agent" => {
+                already_given(agent.is_some(), "--agent")?;
+                agent = Some(list_value(args, &mut i, "--agent")?);
+            }
+            "--text" => {
+                already_given(text.is_some(), "--text")?;
+                text = Some(list_value(args, &mut i, "--text")?);
+            }
             "--since" => {
                 already_given(since.is_some(), "--since")?;
                 let raw = list_value(args, &mut i, "--since")?;
@@ -2303,8 +2312,9 @@ fn parse_list_query(args: &[String]) -> Result<ListQuery, String> {
 /// What `list` takes, in the words an unknown flag uses.
 const LIST_TAKES: &str = "list takes --kind K, --agent A, --text T, --since ID and --limit N";
 
-/// `--limit` and `--since` each take one value. A second one is named
-/// before that value is read, so two equal values are still a repeat.
+/// `--kind`, `--agent`, `--text`, `--limit` and `--since` each take one
+/// value. A second one is named before that value is read, so two equal
+/// values are still a repeat.
 fn already_given(set: bool, flag: &str) -> Result<(), String> {
     if set {
         Err(format!(

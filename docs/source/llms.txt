@@ -17,3 +17,7 @@ Documentation: https://leidarljos.github.io/deedar/
 ## Optional
 
 - [Full technical overview](https://leidarljos.github.io/deedar/llms-full.txt)
+
+## Commands
+
+- `deedar list` narrows with `--kind`, `--agent` and `--text`, keeps the deeds after one accession with `--since ID` and the first N with `--limit N`, and each flag takes one value.

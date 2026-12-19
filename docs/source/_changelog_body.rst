@@ -1,3 +1,14 @@
+0.8.2 (2026-12-16)
+------------------
+
+Fixes
+~~~~~
+
+- Reuse a persistent ``Arc<Client>`` per store path and offload blocking calls via ``spawn_blocking`` in ``deedar-mcp``.
+- Add an incremental shelf cache on ``FsStore`` for ``read_deeds``, ``list``, and ``find``.
+- Memoize ancestor verification in ``build_lineage`` to prevent quadratic re-hashing and re-verification across shared DAG ancestors.
+- Replace unbounded blocking ``LOCK_EX`` in ``append_log`` with bounded ``LOCK_NB`` exponential backoff plus ``sync_data()``, and fsync parent directories in ``atomic_write``.
+
 0.8.1 (2026-12-08)
 ------------------
 
