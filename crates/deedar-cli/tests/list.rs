@@ -648,3 +648,32 @@ fn list_flags_at_a_missing_store_are_checked_before_the_note() {
     );
     assert!(!at.exists(), "a refusal made the store");
 }
+
+/// Every flag `list` refuses at a store is refused at a path with no store,
+/// in the same words, before the note. That path is still not created.
+#[test]
+fn a_list_flag_refused_at_a_store_is_refused_the_same_at_a_missing_store() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let url = shelf(home);
+    let at = home.join("fresh");
+    let fresh = format!("file://{}", at.display());
+    let bad: [&[&str]; 7] = [
+        &["--limit", "0"],
+        &["--limit", "abc"],
+        &["--limit", "-1"],
+        &["--kind", "nope"],
+        &["--bogus"],
+        &["--since"],
+        &["--limit"],
+    ];
+    for flags in bad {
+        let at_store = output(home, &[&["--url", &url, "list"], flags].concat());
+        let missing = output(home, &[&["--url", &fresh, "list"], flags].concat());
+        assert_eq!(at_store.status.code(), Some(1), "{flags:?}");
+        assert_eq!(missing.status.code(), Some(1), "{flags:?}");
+        assert_eq!(String::from_utf8_lossy(&missing.stdout).as_ref(), "");
+        assert_eq!(missing.stderr, at_store.stderr, "{flags:?}");
+    }
+    assert!(!at.exists(), "a refusal made the store");
+}
