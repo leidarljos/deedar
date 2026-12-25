@@ -72,12 +72,14 @@ An append-only Merkle log over the deeds a store has issued, hashed as RFC 9162 
 
 .. rubric:: Functions
 
+- `committed_prefix <rustdoc/deedar/log/fn.committed_prefix.html>`__ (fn). Bytes of the log that end on a committed entry.
 - `consistency_proof <rustdoc/deedar/log/fn.consistency_proof.html>`__ (fn). The consistency proof that a tree of ``old`` leaves is a prefix of these, RFC 9162 section 2.1.4. The nodes recompute both roots; a rewritten log cannot produce a set that yields both. ``None`` when ``old`` is zero or wider than the tree.
 - `from_hex <rustdoc/deedar/log/fn.from_hex.html>`__ (fn). A 32 byte hash from the lower-case hex ``hex`` writes. Any other text yields nothing.
 - `hex <rustdoc/deedar/log/fn.hex.html>`__ (fn). Hex, lower case, fixed width.
 - `inclusion_proof <rustdoc/deedar/log/fn.inclusion_proof.html>`__ (fn). The audit path for the leaf at ``index``, RFC 9162 section 2.1.3: sibling subtree roots, innermost first.
 - `leaf_hash <rustdoc/deedar/log/fn.leaf_hash.html>`__ (fn). Leaf hash, ``SHA-256(0x00 || entry)``.
 - `node_hash <rustdoc/deedar/log/fn.node_hash.html>`__ (fn). Interior hash, ``SHA-256(0x01 || left || right)``.
+- `parse_entries <rustdoc/deedar/log/fn.parse_entries.html>`__ (fn). Parse a committed log. Empty lines are ignored. A line that is not an entry is an error: nothing in the committed prefix is skipped.
 - `root <rustdoc/deedar/log/fn.root.html>`__ (fn). The Merkle root over ``leaves``, RFC 9162 section 2.1: the tree splits at the largest power of two below the width, which is the shape the proofs below are sound over.
 - `verify_consistency <rustdoc/deedar/log/fn.verify_consistency.html>`__ (fn). Whether the tree of ``old`` leaves with ``old_root`` is a prefix of the tree of ``new`` leaves with ``new_root``; both roots are recomputed from ``nodes``.
 - `verify_inclusion <rustdoc/deedar/log/fn.verify_inclusion.html>`__ (fn). Whether ``leaf`` sits at ``index`` of a tree of ``size`` leaves with that root.
@@ -236,6 +238,7 @@ C2SP ``tlog-checkpoint`` + ``tlog-cosignature@v1`` witness cosigning and split-v
 - `encode_response <rustdoc/deedar/fn.encode_response.html>`__ (fn).
 - `ensure_dir <rustdoc/deedar/fn.ensure_dir.html>`__ (fn).
 - `explain_accession <rustdoc/deedar/fn.explain_accession.html>`__ (fn). The sentence for an accession that did not resolve to one deed.
+- `explain_accession_in <rustdoc/deedar/fn.explain_accession_in.html>`__ (fn). Same as ``explain_accession``, operating directly on a shared ``FsStore``.
 - `imprint_hash <rustdoc/deedar/fn.imprint_hash.html>`__ (fn). SHA-256 of the on-disk ``{id}.evidence`` file bytes.
 - `is_write_once_addr <rustdoc/deedar/fn.is_write_once_addr.html>`__ (fn).
 - `load_host_signing_key <rustdoc/deedar/fn.load_host_signing_key.html>`__ (fn). Load the configured host Ed25519 signing key (``DEEDAR_HOST_SIGNING_KEY`` or default path).
@@ -243,6 +246,7 @@ C2SP ``tlog-checkpoint`` + ``tlog-cosignature@v1`` witness cosigning and split-v
 - `open <rustdoc/deedar/fn.open.html>`__ (fn).
 - `parse_ed25519_pubkey_hex <rustdoc/deedar/fn.parse_ed25519_pubkey_hex.html>`__ (fn). Parse a 64-character lowercase/uppercase hex Ed25519 verifying key.
 - `prefix_matches <rustdoc/deedar/fn.prefix_matches.html>`__ (fn). Accessions whose id, deed digest, or product path starts with ``raw``.
+- `prefix_matches_in <rustdoc/deedar/fn.prefix_matches_in.html>`__ (fn). Same as ``prefix_matches``, operating directly on a shared ``FsStore``.
 - `resolve <rustdoc/deedar/fn.resolve.html>`__ (fn). Slug accession, or ``sha256:`` of deed bytes or a product path on a listed deed.
 - `store_dir <rustdoc/deedar/fn.store_dir.html>`__ (fn).
 - `timestamp_req <rustdoc/deedar/fn.timestamp_req.html>`__ (fn). RFC 3161 TimeStampReq version 1. MessageImprint is SHA-256 of ``hashed_message``.
