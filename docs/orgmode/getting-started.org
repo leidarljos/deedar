@@ -93,7 +93,8 @@ this deed until something supersedes it.
 
 * 4. Supersede it
 
-A deed is never edited. A better take is a new deed that names the old one.
+A deed is never edited. A better take is a new deed, with the old one after
+=--supersedes=.
 
 # [[[cog
 # import sys
@@ -188,4 +189,4 @@ On the next handover =deedar check /tmp/bag2 --since head.txt= also shows the lo
 - [[file:concepts.org][Concepts]]: the bytes, the deed, the log, the bag, and the citation.
 - [[file:explanation.org][Explanation]]: what a signature covers, and what the log adds.
 - [[file:reference.org][Reference]]: kinds, verbs, the log, the store layout.
-- [[file:api.org][API reference]]: the =deed= and =deedar= crates, generated from rustdoc.
+- [[file:api.org][API reference]]: the =deed= and =deedar= crates, generated from their source.

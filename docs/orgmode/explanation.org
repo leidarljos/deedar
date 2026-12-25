@@ -93,6 +93,6 @@ are whole lines in some order, never interleaved bytes.
 
 The accession is the only thing that crosses the stack. A tracker cites it
 on a node; a pack cites it in a claim; this store answers =get=, =trail=,
-=evidence= and =current= for it. None of the three opens another's format.
+=evidence= and =current= for it. None of the three opens the format of another.
 The seat composes them by passing accessions on pipes, and a handover
 carries the deeds beside the tracker slice and the claims that cite them.

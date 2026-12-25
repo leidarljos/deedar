@@ -58,8 +58,8 @@ Windows
 The release workflow uploads Linux and macOS archives. A Windows build
 uses the crates.io command or a checkout, both below.
 
-cargo binstall
-==============
+``cargo binstall``
+==================
 
 ``cargo binstall`` reads ``[package.metadata.binstall]`` and downloads the
 release archive for the running target. It prints the package and
@@ -70,7 +70,7 @@ version it fetched, and where it put each binary.
    cargo binstall --no-confirm deedar-cli
    cargo binstall --no-confirm deedar-mcp
 
-``--root DIR`` chooses the prefix. Omit it and binstall uses its default.
+``--root DIR`` chooses the prefix. Without it, ``cargo binstall`` uses its default.
 ``deedar-mcp`` speaks the protocol on standard input and needs a client
 there. With none, it prints that it expects an MCP client on standard
 input and exits 1.

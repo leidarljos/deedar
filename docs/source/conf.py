@@ -96,7 +96,8 @@ PAGE_DESCRIPTIONS = {
         "Why a deed is frozen, what the log adds, and what a signature covers."
     ),
     "seat": (
-        "This crate is one habitat. Citing a deed names it; the bytes stay in deedar."
+        "A seat is one person or agent at work on one machine, with its memory and "
+        "its tasks."
     ),
     "api": "Public items of the deed and deedar crates, generated from rustdoc.",
     "changelog": "What each version of deedar changed.",

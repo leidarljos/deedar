@@ -100,7 +100,7 @@ beside those folders. Wrapped as a satchel, that directory is
 =data/deeds=. A producer writing the bag by hand uses the same files.
 Each folder is named for the accession in its =deed.bin= and
 =proof.txt=, and a folder with any other name is refused.
-Every path is a regular file or a real directory. A symlink or a fifo is
+Every path is a regular file or a real directory. A symlink or a named pipe is
 refused. A symlinked deed folder stays unopened.
 
 =deed.bin= is the canonical deed bytes. =proof.txt= names that digest

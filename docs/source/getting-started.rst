@@ -64,7 +64,8 @@ this deed until something supersedes it.
 4. Supersede it
 ===============
 
-A deed is never edited. A better take is a new deed that names the old one.
+A deed is never edited. A better take is a new deed, with the old one after
+``--supersedes``.
 
 .. code:: console
 
@@ -132,4 +133,4 @@ Where next
 - :doc:`Concepts <concepts>`: the bytes, the deed, the log, the bag, and the citation.
 - :doc:`Explanation <explanation>`: what a signature covers, and what the log adds.
 - :doc:`Reference <reference>`: kinds, verbs, the log, the store layout.
-- :doc:`API reference <api>`: the ``deed`` and ``deedar`` crates, generated from rustdoc.
+- :doc:`API reference <api>`: the ``deed`` and ``deedar`` crates, generated from their source.

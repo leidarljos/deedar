@@ -17,15 +17,15 @@ Docs: https://leidarljos.github.io/deedar/
 | Page | What it answers |
 |---|---|
 | [Installation](https://leidarljos.github.io/deedar/install.html) | Linux, macOS, and Windows |
-| [Getting started](https://leidarljos.github.io/deedar/getting-started.html) | Freeze a file, prove it, supersede it |
+| [Getting started](https://leidarljos.github.io/deedar/getting-started.html) | Freeze a file, check it, supersede it |
 | [How-to](https://leidarljos.github.io/deedar/howto.html) | Export, check, hand a receipt |
 | [Concepts](https://leidarljos.github.io/deedar/concepts.html) | Bytes, deed, log, bag, citation |
 | [Explanation](https://leidarljos.github.io/deedar/explanation.html) | What a signature covers, and what the log adds |
 | [Reference](https://leidarljos.github.io/deedar/reference.html) | Kinds, accessions, the log |
-| [API reference](https://leidarljos.github.io/deedar/api.html) | `deed` and `deedar`, generated from rustdoc |
+| [API reference](https://leidarljos.github.io/deedar/api.html) | `deed` and `deedar`, generated from their source |
 | [Changelog](https://leidarljos.github.io/deedar/changelog.html) | What each version changed |
 
-The seat that cites a deed is documented at https://leidarljos.github.io.
+`ljos`, the command that cites a deed on a ticket: https://leidarljos.github.io.
 
 ## Install
 
@@ -34,9 +34,10 @@ $ cargo binstall deedar-cli
 $ export DEEDAR_URL=file://$HOME/.local/share/deedar/store
 ```
 
-`deedar-mcp` is the read-only MCP surface. There is no daemon: each command
-opens the store, and the first `create` makes it. Release archives, crates.io,
-a checkout install and the signing key are on the installation page.
+`deedar-mcp` is a read-only Model Context Protocol (MCP) server for the same
+store. There is no daemon: each command opens the store, and the first `create`
+makes it. Release archives, crates.io, a checkout install and the signing key
+are on the installation page.
 
 ## First minute
 
@@ -77,9 +78,10 @@ the head is unsigned, so every proof above is against a head this bag asserted a
   citations moved.
 - `evidence`, `current` and `export` take one id, several, or `-` from a
   pipe, and exit non-zero on any failure.
-- The log is RFC 9162 hashing (doi:10.17487/RFC9162). Inclusion receipts
-  travel with an export, `log bridge` proves a log grew from a head you
-  kept, and `log audit` finds a deed that was logged and is gone.
+- The log hashes as Certificate Transparency does (doi:10.17487/RFC9162).
+  Inclusion receipts travel with an export, `log bridge` shows that a log grew
+  from a head you kept, and `log audit` finds a deed that was logged and is
+  gone.
 - A configured host key signs heads, sidecars and satchel manifests, and a
   receiver lists the keys it accepts. The default key is one file per user
   account, so a signature names an account on one machine; `--agent` is what
