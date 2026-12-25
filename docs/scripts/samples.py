@@ -274,8 +274,8 @@ class Session:
             output += "\n"
         return f"$ {display}\n{output}"
 
-    def server_stays_up(self) -> str:
-        """``deedar-mcp`` waits on stdin. The sample is the invocation."""
+    def server_waits(self) -> None:
+        """``deedar-mcp`` with no arguments waits on stdin, as the page says."""
         proc = subprocess.Popen(
             [str(_BINS["deedar-mcp"])],
             stdin=subprocess.PIPE,
@@ -289,7 +289,7 @@ class Session:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=MCP_WAIT_SECONDS)
-            return "$ deedar-mcp\n"
+            return
         err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
         raise SystemExit(
             f"{self.name}: deedar-mcp exited {proc.returncode} "
@@ -490,7 +490,10 @@ def howto_attest() -> str:
 def howto_mcp() -> str:
     session = Session("ht-mcp")
     try:
-        return session.server_stays_up()
+        session.server_waits()
+        return session.step("deedar-mcp --version") + session.step(
+            "deedar-mcp < /dev/null", expect=1
+        )
     finally:
         session.close()
 

@@ -52,8 +52,8 @@ non-zero when any deed does not check, so a shell hook can stop on them.
 Sign what you hand over
 =======================
 
-The seed below is 32 zero bytes, so the signature on this page is the one
-those bytes produce. A key you will keep is 32 bytes from ``/dev/urandom``.
+The seed on this page is 32 zero bytes, so the signature is the one those bytes
+produce. A key you will keep is 32 bytes from ``/dev/urandom``.
 
 .. code:: console
 
@@ -135,7 +135,7 @@ Keep a head between handovers
 The bridge is the consistency path from the head you kept to the new one.
 ``check`` requires it to start at the kept head and end at the head the
 bag's deeds are proven against, so a log rewritten in between fails. A
-bridge on its own proves nothing here: the sender picks both of its heads.
+bridge on its own says nothing here: the sender picks both of its heads.
 
 Take a handover into a store
 ============================
@@ -177,7 +177,7 @@ and ``deeds/ID.head``. Once the bag is gone, ``evidence``, ``trail``, ``current`
 and ``log audit`` still answer here.
 
 Nothing is written unless every deed can be held. A deed frozen here with
-other bytes, tombstoned, or logged with another digest or time refuses the
+other bytes, deleted here, or logged with another digest or time refuses the
 whole bag, and so does one made from a source or revised by a successor
 that neither the bag nor the store has. Importing the same bag again
 writes nothing.
@@ -253,8 +253,8 @@ In the store's ``layout``, with the public key of the sample seed from the signi
    signer = ed25519:3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
 
 Without the line, attestation is optional and a keyed-hash sidecar still
-opens. A keyed hash proves the bytes are the bytes; it cannot prove who was
-entitled to make them, because whoever can check it can mint it.
+opens. A keyed hash shows that the bytes are unchanged. It cannot show who was
+entitled to make them: whoever can check it can mint it.
 
 The demand is worth what guards ``layout`` and the key. An agent that can
 edit the layout can list a key of its own, and an agent running as the
@@ -283,22 +283,26 @@ Retract a deed
    $ deedar log audit
    deedar: missing deed-file-the-parser-patch  deed tombstoned: deed-file-the-parser-patch
 
-The deed is tombstoned, the log entry stays, and ``log audit`` reports the
+The deed becomes a tombstone, the log entry stays, and ``log audit`` reports the
 gap. Nothing is erased, so a citation of a deleted deed still reads as
 deleted, and the log entry shows the deed was there.
 
 Serve the store to an agent
 ===========================
 
+The server is a program of its own, ``deedar-mcp``. A client starts it and speaks
+the Model Context Protocol (MCP) with it on standard input and output.
+
 .. code:: console
 
-   $ deedar-mcp
+   $ deedar-mcp --version
+   deedar-mcp 0.9.0
+   $ deedar-mcp < /dev/null
+   deedar-mcp: expects an MCP client on standard input, and it closed before one sent initialize; `deedar-mcp --help`
 
-The server is the ``deedar-mcp`` binary. It speaks on standard input and
-output.
-``deedar-mcp --help`` and ``deedar-mcp --version`` print and exit.
-With no arguments it waits for a client.
-If standard input closes before a client sends ``initialize``, it prints one line that it expects an MCP client there, and exits 1.
+With no arguments it waits for a client. When standard input closes before a
+client sends ``initialize``, as in the second command, it says so and exits 1.
+``deedar-mcp --help`` prints the usage.
 ``deedar mcp`` prints :literal:`unknown command mcp; \`deedar --help\``.
 
 With ``DEEDAR_URL`` unset or empty, the server uses the seat store, the same
