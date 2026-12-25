@@ -17,6 +17,8 @@ Fixes
 0.8.2 (2026-12-16)
 ------------------
 
+.. _fixes-1:
+
 Fixes
 ~~~~~
 
@@ -28,6 +30,8 @@ Fixes
 0.8.1 (2026-12-08)
 ------------------
 
+.. _fixes-2:
+
 Fixes
 ~~~~~
 
@@ -35,6 +39,8 @@ Fixes
 
 0.8.0 (2026-12-08)
 ------------------
+
+.. _features-1:
 
 Features
 ~~~~~~~~
@@ -44,7 +50,7 @@ Features
 0.7.1 (2026-11-18)
 ------------------
 
-.. _fixes-1:
+.. _fixes-3:
 
 Fixes
 ~~~~~
@@ -92,7 +98,7 @@ Documentation
 0.7.0 (2026-11-18)
 ------------------
 
-.. _features-1:
+.. _features-2:
 
 Features
 ~~~~~~~~
@@ -101,7 +107,7 @@ Features
 - ``deedar list`` and ``deedar_list`` take optional kind, agent and text, and return the matching deeds in accession order.
 - create, evidence and export stream a product file, so a large file no longer costs its size in memory.
 
-.. _fixes-2:
+.. _fixes-4:
 
 Fixes
 ~~~~~
