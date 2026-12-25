@@ -13,11 +13,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  # The build attestations: a signed statement that this workflow built
-  # each archive, which `gh attestation verify` and the ljos installer check.
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -79,6 +75,10 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
