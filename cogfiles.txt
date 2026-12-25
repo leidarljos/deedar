@@ -5,7 +5,7 @@ Cargo.toml -I scripts
 docs/source/conf.py -I scripts
 # Pages whose samples are regenerated from the binary.
 # From the repo root: cog --check @cogfiles.txt
-README.md
+README.md -I docs/scripts -p "import samples"
 docs/orgmode/getting-started.org
 docs/orgmode/howto.org
 # The index first minute is a transcript of the binary at a pinned clock.

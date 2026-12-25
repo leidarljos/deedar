@@ -2,12 +2,17 @@
 
    <div class="vi-hero">
      <p class="vi-hero-name">deedar</p>
-     <p class="vi-hero-tagline">deedar stores the product of one unit of work as a deed: the bytes by hash, who produced them, and the deeds they were made from. Each deed is appended to a Merkle log. A reader who kept a head can show the deed was in that log, and a citation names the deed by its accession.</p>
+     <p class="vi-hero-tagline">What did this unit of work produce?</p>
      <div class="vi-hero-actions">
        <a class="vi-btn vi-btn-gold" href="getting-started.html">Get started</a>
        <a class="vi-btn vi-btn-ghost" href="install.html">Installation</a>
      </div>
    </div>
+
+deedar stores the product of one unit of work as a deed: the bytes by
+hash, who produced them, and the deeds they were made from. Each deed is
+appended to a Merkle log. A reader who kept a head can show the deed was
+in that log, and a citation names the deed by its accession.
 
 This site documents deedar 0.9.0.
 
