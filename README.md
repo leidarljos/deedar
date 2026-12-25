@@ -12,15 +12,6 @@ stay in the store.
 
 Docs: https://leidarljos.github.io/deedar/
 
-## Why
-
-The next unit of work opens the product by accession. A better take is
-a new deed that `--supersedes` the old one. `current` prints the tip;
-over several ids it says which citations moved. The log is RFC 9162
-hashing (doi:10.17487/RFC9162): inclusion receipts travel with an
-export, `log bridge` proves a log grew from a head you kept, and
-`log audit` finds a deed that was logged and is gone.
-
 ## Guides
 
 | Page | What it answers |
@@ -44,14 +35,8 @@ $ export DEEDAR_URL=file://$HOME/.local/share/deedar/store
 ```
 
 `deedar-mcp` is the read-only MCP surface. There is no daemon: each command
-opens the store. The first `create` makes it. A read does not: until then,
-`deedar list` prints one line saying there is no store yet and how to make one,
-unless one of its flags is refused first.
-`deedar list` narrows with `--kind`, `--agent` and `--text`, keeps the
-deeds after one accession with `--since ID` and the first N with
-`--limit N`, and each flag takes one value.
-Release archives, crates.io, and a checkout install are
-on the installation page, including `DEEDAR_HOST_SIGNING_KEY`.
+opens the store, and the first `create` makes it. Release archives, crates.io,
+a checkout install and the signing key are on the installation page.
 
 ## First minute
 
@@ -59,15 +44,7 @@ The block is a fresh store with signing off, recorded with the clock
 stopped. Run it yourself and the time and the root will differ; the other
 lines will not.
 
-<!-- [[[cog
-import sys
-from pathlib import Path
-start = Path(cog.inFile).resolve().parent
-root = next(p for p in [start, *start.parents] if (p / "docs" / "scripts" / "samples.py").is_file())
-sys.path[:0] = [str(root / "docs" / "scripts")]
-import samples
-cog.out(samples.transcript("readme"))
-]]] -->
+<!-- [[[cog cog.out(samples.transcript("readme")) ]]] -->
 ```console
 $ export DEEDAR_URL=file:///tmp/deeds
 $ export DEEDAR_HOST_SIGNING_KEY=off
@@ -100,13 +77,13 @@ the head is unsigned, so every proof above is against a head this bag asserted a
   citations moved.
 - `evidence`, `current` and `export` take one id, several, or `-` from a
   pipe, and exit non-zero on any failure.
-- A configured host key signs heads, sidecars and satchel manifests. With signing off, nothing is signed. A receiver lists accepted keys in its store's `layout`.
-  `deedar host accept` adds this host's own key there, except in a store
-  whose layout says `attestation = required`.
-- The default host key is one file per user account, so a signature names an
-  account on one machine. Seats and agents under that account share it, and
-  `--agent` is what the caller says. See the explanation page for keeping
-  the key out of an agent's reach.
+- The log is RFC 9162 hashing (doi:10.17487/RFC9162). Inclusion receipts
+  travel with an export, `log bridge` proves a log grew from a head you
+  kept, and `log audit` finds a deed that was logged and is gone.
+- A configured host key signs heads, sidecars and satchel manifests, and a
+  receiver lists the keys it accepts. The default key is one file per user
+  account, so a signature names an account on one machine; `--agent` is what
+  the caller says. The explanation page says how to keep the key apart.
 - Bytes and deeds are content addressed. Log appends take a file lock, so
   two processes minting at once write whole lines.
 
