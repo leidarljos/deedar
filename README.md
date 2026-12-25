@@ -4,11 +4,11 @@
   <img src="docs/logo/icon.svg" width="120" height="120" alt="deedar: a receipt pinned through a gold seal">
 </p>
 
-deedar stores the product of one unit of work as a deed: the bytes by
-hash, who produced them, and the deeds they were made from. Each deed
-is appended to a Merkle log. A reader who kept a head can show the deed
-was in that log. A tracker or a pack cites the accession. The bytes
-stay in the store.
+**What did this unit of work produce?** deedar stores the product as a
+deed: the bytes by hash, who produced them, and the deeds they were made
+from. Each deed is appended to a Merkle log. A reader who kept a head
+can show the deed was in that log. A tracker or a pack cites the
+accession. The bytes stay in the store.
 
 Docs: https://leidarljos.github.io/deedar/
 
