@@ -340,5 +340,9 @@ was. ``writes`` also writes a directory the caller names.
 - ``deedar_log_head`` reads. The append-only log's head: how many deeds it covers and the Merkle root over them.
 - ``deedar_trail`` reads. The deed and every input it was made from: its sources that are deeds, and theirs, walked back to the leaves.
 
+``deedar_list`` and ``deedar_trail`` answer with one object, and its ``deeds``
+field holds the rows. MCP structured content is an object, so a client on
+any protocol version gets the rows and the schema that describes them.
+
 Two prompts, ``check_a_handover`` and ``stand_behind_a_deed``, sequence a
 handover check and standing behind one deed.

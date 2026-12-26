@@ -42,6 +42,18 @@ const TOOLS: &[&str] = &[
     "deedar_trail",
 ];
 
+/// Tools that answer with structured content. A peer before MCP 2026-07-28
+/// keeps an output schema only when its root `type` is `object`.
+const STRUCTURED: &[&str] = &[
+    "deedar_check",
+    "deedar_current",
+    "deedar_get",
+    "deedar_list",
+    "deedar_log_audit",
+    "deedar_log_head",
+    "deedar_trail",
+];
+
 const EDITION: &str = "https://example.invalid/edition";
 const EXCERPT: &str = "what the seat quoted";
 const MISSING: &str = "deed-quote-missing";
@@ -50,6 +62,9 @@ const MISSING: &str = "deed-quote-missing";
 const DEED_FIELDS: &[&str] = &[
     "agent", "body", "digest", "id", "kind", "name", "paths", "sources",
 ];
+
+/// What `deedar_list` and `deedar_trail` publish around their rows.
+const LIST_FIELDS: &[&str] = &["deeds"];
 
 const HEAD_FIELDS: &[&str] = &["root", "size"];
 
@@ -340,6 +355,13 @@ fn assert_deed(value: &Value, deed: &Deed) {
     assert_eq!(row["body"], serde_json::to_value(&deed.body).expect("body"));
 }
 
+/// The rows of a `deedar_list` or `deedar_trail` answer.
+fn rows_of(value: &Value) -> &[Value] {
+    fields(value, LIST_FIELDS)["deeds"]
+        .as_array()
+        .unwrap_or_else(|| panic!("deeds is an array, got {value}"))
+}
+
 fn assert_quote(body: &Value) {
     let root = fields(body, &["quote"]);
     let quote = fields(
@@ -431,6 +453,24 @@ async fn every_tool_answers_with_its_fields_and_names_a_bad_accession() {
             "{} carries no description",
             tool.name
         );
+        let schema = tool.output_schema.as_deref();
+        if STRUCTURED.contains(&tool.name.as_ref()) {
+            let schema =
+                schema.unwrap_or_else(|| panic!("{} publishes no output schema", tool.name));
+            assert_eq!(schema.get("type"), Some(&json!("object")), "{}", tool.name);
+        } else {
+            assert!(schema.is_none(), "{} publishes an output schema", tool.name);
+        }
+    }
+    for name in ["deedar_list", "deedar_trail"] {
+        let tool = tools.iter().find(|tool| tool.name == name).expect(name);
+        let schema = tool.output_schema.as_deref().expect(name);
+        assert_eq!(
+            schema["properties"]["deeds"]["type"],
+            json!("array"),
+            "{name}"
+        );
+        assert_eq!(schema["required"], json!(["deeds"]), "{name}");
     }
 
     let got = ask(peer, "deedar_get", Some(id_args(made.id.as_str()))).await;
@@ -446,18 +486,14 @@ async fn every_tool_answers_with_its_fields_and_names_a_bad_accession() {
     assert_file(&by_path["body"], &solo_path);
 
     let listed = ask(peer, "deedar_list", None).await;
-    let listed = listed
-        .as_array()
-        .unwrap_or_else(|| panic!("list is an array, got {listed}"));
+    let listed = rows_of(&listed);
     assert_eq!(listed.len(), deeds.len());
     for (row, deed) in listed.iter().zip(&deeds) {
         assert_deed(row, deed);
     }
 
     let trail = ask(peer, "deedar_trail", Some(id_args("deed-quote-made"))).await;
-    let trail = trail
-        .as_array()
-        .unwrap_or_else(|| panic!("trail is an array, got {trail}"));
+    let trail = rows_of(&trail);
     let trail_ids: Vec<&str> = trail
         .iter()
         .map(|row| {
@@ -776,10 +812,8 @@ async fn current_on_a_cycle_returns_each_member_once() {
 }
 
 fn row_ids(value: &Value) -> Vec<&str> {
-    let rows = value
-        .as_array()
-        .unwrap_or_else(|| panic!("list is an array, got {value}"));
-    rows.iter()
+    rows_of(value)
+        .iter()
         .map(|row| {
             row.get("id")
                 .and_then(Value::as_str)
@@ -835,7 +869,7 @@ async fn deedar_list_with_an_agent_returns_only_that_agents_rows() {
 
     let seat = ask(peer, "deedar_list", Some(json!({ "agent": "seat" }))).await;
     assert_eq!(row_ids(&seat), ACCESSIONS);
-    for row in seat.as_array().expect("rows") {
+    for row in rows_of(&seat) {
         assert_eq!(row["agent"], json!("seat"));
     }
 

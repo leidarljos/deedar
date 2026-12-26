@@ -166,14 +166,30 @@ pub struct HandoverRow {
     pub bridged_from: Option<usize>,
 }
 
+/// What `deedar_list` and `deedar_trail` return.
+///
+/// Before MCP 2026-07-28, structured content and an output schema are
+/// JSON objects, and rmcp drops any other value for a peer on such a
+/// version ([SEP-2106]). The rows sit under `deeds` so every peer gets them.
+///
+/// [SEP-2106]: https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2106
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct DeedList {
+    /// For `deedar_list`, accession order. For `deedar_trail`, the deed
+    /// first, then the inputs it was made from.
+    pub deeds: Vec<DeedRow>,
+}
+
 /// What `deedar_current` returns.
 ///
 /// One tip is the deed, the same object a seat already reads. A fork or
 /// a cycle is every current deed and a `note`, and that call still
 /// succeeds. The two shapes are untagged so the one-tip object does not
-/// grow a field.
+/// grow a field. Both are objects, and the schema says so at its root, so
+/// a peer before MCP 2026-07-28 keeps it, as with [`DeedList`].
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
+#[schemars(extend("type" = "object"))]
 pub enum CurrentResult {
     /// The one deed with no live edge out.
     One(DeedRow),
@@ -442,7 +458,7 @@ impl DeedarServer {
     async fn deedar_list(
         &self,
         Parameters(args): Parameters<ListArgs>,
-    ) -> Result<Json<Vec<DeedRow>>, McpError> {
+    ) -> Result<Json<DeedList>, McpError> {
         let rows = self
             .run_blocking(move |inner| {
                 let (client, _) = inner.open(Access::Read)?;
@@ -461,7 +477,7 @@ impl DeedarServer {
                 Ok(rows.iter().map(row).collect())
             })
             .await?;
-        Ok(Json(rows))
+        Ok(Json(DeedList { deeds: rows }))
     }
 
     #[tool(
@@ -475,7 +491,7 @@ impl DeedarServer {
     async fn deedar_trail(
         &self,
         Parameters(args): Parameters<IdArgs>,
-    ) -> Result<Json<Vec<DeedRow>>, McpError> {
+    ) -> Result<Json<DeedList>, McpError> {
         let rows = self
             .run_blocking(move |inner| {
                 let (client, _) = inner.open(Access::Read)?;
@@ -488,7 +504,7 @@ impl DeedarServer {
                 Ok(rows.iter().map(row).collect())
             })
             .await?;
-        Ok(Json(rows))
+        Ok(Json(DeedList { deeds: rows }))
     }
 
     #[tool(
@@ -1050,7 +1066,7 @@ mod tests {
             clone.deedar_log_audit(),
         );
         assert_eq!(got.expect("get").0.id, "deed-quote-first");
-        assert_eq!(listed.expect("list").0.len(), 1);
+        assert_eq!(listed.expect("list").0.deeds.len(), 1);
         assert_eq!(head.expect("head").0.size, 1);
         assert!(audit.expect("audit").0.clean);
 
@@ -1064,7 +1080,7 @@ mod tests {
             }))
             .await
             .expect("list after external create");
-        let ids: Vec<&str> = after.0.iter().map(|row| row.id.as_str()).collect();
+        let ids: Vec<&str> = after.0.deeds.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["deed-quote-first", "deed-quote-second"]);
     }
 }
