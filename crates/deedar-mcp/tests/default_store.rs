@@ -91,9 +91,10 @@ async fn listed(home: &Path, deedar_url: Option<&str>) -> Vec<String> {
         .await
         .expect("deedar_list");
     client.cancel().await.expect("stop");
-    let rows = result.structured_content.expect("structured rows");
-    rows.as_array()
-        .expect("a list")
+    let answer = result.structured_content.expect("structured rows");
+    answer["deeds"]
+        .as_array()
+        .expect("a list under deeds")
         .iter()
         .map(|row| row["id"].as_str().expect("id").to_string())
         .collect()
