@@ -308,7 +308,6 @@ pub fn verify_ed25519(
     Err(Error::Evidence("host signature".into()))
 }
 
-/// The bytes both constructions cover, so the canonical form is one thing.
 /// The attested message, for a test that checks two domains stay apart.
 #[cfg(test)]
 #[must_use]
@@ -316,6 +315,7 @@ pub fn attested_for_test(deed_bytes: &[u8], unix_time: u64) -> Vec<u8> {
     attested(deed_bytes, unix_time)
 }
 
+/// The bytes both constructions cover, so the canonical form is one thing.
 fn attested(deed_bytes: &[u8], unix_time: u64) -> Vec<u8> {
     // Domain, one zero octet so the tag cannot run into the deed, the deed,
     // and the time as a little-endian `u64` (8 octets, the schema's `UInt64`).
