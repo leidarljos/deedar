@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use deed::{DeedId, Error, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::attest::ED25519;
@@ -325,4 +325,28 @@ fn attested(deed_bytes: &[u8], unix_time: u64) -> Vec<u8> {
     message.extend_from_slice(deed_bytes);
     message.extend_from_slice(&unix_time.to_le_bytes());
     message
+}
+
+#[cfg(test)]
+mod tests {
+    const KEY: [u8; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31,
+    ];
+    const DEED: &[u8] = b"deed-quote-kat";
+    const UNIX_TIME: u64 = 1_700_000_000;
+    // Python's hmac.new(KEY, b"deedar.host.v1\0" + DEED + UNIX_TIME as
+    // little-endian u64, hashlib.sha256), outside this crate's HMAC stack.
+    const TAG: &str = "055448c0d2b1ec6921cc44bbad8beb66084a281033f4dc00c62abc474deb2b92";
+
+    #[test]
+    fn the_host_keyed_hash_matches_an_independent_hmac_sha256() {
+        let tag = super::sign(&KEY, DEED, UNIX_TIME).unwrap();
+        assert_eq!(crate::attest::to_hex(&tag), TAG);
+        super::verify(&KEY, DEED, UNIX_TIME, &tag).unwrap();
+
+        let mut flipped = tag;
+        flipped[0] ^= 1;
+        assert!(super::verify(&KEY, DEED, UNIX_TIME, &flipped).is_err());
+    }
 }
