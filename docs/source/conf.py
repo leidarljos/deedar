@@ -27,7 +27,7 @@ extensions = [
 templates_path = ["_templates"]
 # Included fragments. Sphinx still includes them; it does not publish them
 # as their own pages, so their headings do not take a second set of labels.
-exclude_patterns = ["_*.rst"]
+exclude_patterns = ["_*.rst", "_extra"]
 
 html_theme = "shibuya"
 html_static_path = ["_static"]
