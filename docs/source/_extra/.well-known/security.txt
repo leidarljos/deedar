@@ -1,0 +1,25 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Contact: mailto:rgoswami@ieee.org
+Expires: 2027-12-31T23:59:59Z
+Encryption: openpgp4fpr:74b1f67d8e43a94a755407689ccce36402cb49a6
+Preferred-Languages: en
+Canonical: https://leidarljos.github.io/deedar/.well-known/security.txt
+
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEdLH2fY5DqUp1VAdonMzjZALLSaYFAms3LX0ACgkQnMzjZALL
+SaYxUw//SoakPHCSEzEZLWLj4LNjZ+22PQPsybwQNv/uAdH8YGnKqAKYkDlG2mtD
+FvJBCH0hWCC7IKtYa9fBjMD3CR1MgiDSAToHHGoDZ8GM1/79ZbYcR3PkeIbf7ABt
+o+mxgRD/BvvZl6XRbPIHAKTLZ4wYW8Hml+JjEt20kWrZMjOrCLBiqPqyJDuX1MVn
+OT+sia+Iz0tGpTm4ocys7g7Pk6EmwmYDJJlGcY5YrXs7oswUb0HWYtue6dfN/wW5
+il++Vijd4HeJxdFbnDYFMS0w4pnuZRrlh9gfV7H39NrNWIV0jTYbYKP+mSCHAKsz
+dJboe0kijITF6n/lttPr+RyhpyqiKr9G7dnkkQJRGDkkwWhpS0hKXD71Wd9EWUjX
+o+0YzoqjBjdsb5992zDgAgoSClg6TomyfxaxBqZmxOjLMDzsGGsF1E8V6t7a6fSZ
+gKt37lb7bdw9nbRQfo7KQL3rNU6IceSGXok6Rre1+V/T3DuY9LPa+lTmlKpeBWTC
+asr+YsFG6oDtIo+VD5T0xMeUFY0+MI5MhGLRlJCE/tFIJQpI09qzm2UUGKQcOHH2
+V2kHecBusj7RaydBEw11CWNIdfCI35GNEaqDIrUVSlM7H51WTBMvvFBrORmSSI5S
+ySHjTaIeE364d9C9IlMVy+Dox8Ne60lqQW+uo5q7TmGqnoJdBvE=
+=ccfa
+-----END PGP SIGNATURE-----

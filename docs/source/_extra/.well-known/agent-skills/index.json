@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "deedar-docs",
+      "type": "skill-md",
+      "description": "Look up deedar content-addressed, Ed25519-signed artifact and provenance deed store documentation.",
+      "url": "https://leidarljos.github.io/deedar/.well-known/agent-skills/deedar-docs/SKILL.md",
+      "digest": "sha256:506b939ef0b81db644066ab060fbbca0667c127b50cee3a0e19a4656828bad30"
+    }
+  ]
+}
