@@ -7,7 +7,7 @@ The library crates are =deed= (package =deedar-deed=) and =deedar=.
 the [[file:howto.org][how-to]]. The data those types store is drawn on
 the [[file:concepts.org][concepts]] page.
 
-The tables below are generated from the rustdoc HTML of:
+These tables are generated from the rustdoc HTML of:
 
 #+begin_src console
 $ cargo doc --no-deps --locked -p deedar-deed -p deedar

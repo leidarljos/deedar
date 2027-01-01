@@ -1,4 +1,4 @@
-A deed is the frozen record of one product. The store holds the bytes,
+A deed is the frozen record of one product. The store keeps the bytes,
 the record, and an append-only log. A citation names the accession. The
 bytes stay in the store.
 
@@ -60,7 +60,7 @@ Bag
 ``export --into DIR`` writes the deed, its bytes, its evidence, and the
 receipt. Wrapped as a satchel, that directory is ``data/deeds``.
 ``check`` proves each receipt against the head in the bag. ``import``
-holds the deeds in another store. The :doc:`how-to <howto>` signs
+stores the deeds in another store. The :doc:`how-to <howto>` signs
 the bag and takes it in.
 
 Citation

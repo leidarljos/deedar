@@ -4,7 +4,7 @@ The library crates are ``deed`` (package ``deedar-deed``) and ``deedar``.
 the :doc:`how-to <howto>`. The data those types store is drawn on
 the :doc:`concepts <concepts>` page.
 
-The tables below are generated from the rustdoc HTML of:
+These tables are generated from the rustdoc HTML of:
 
 .. code:: console
 

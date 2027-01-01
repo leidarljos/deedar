@@ -5,7 +5,7 @@ here is the work, this is its identity, take it. The next unit
 opens that deed by `id`.
 
 deedar is the writer. A deed is the noun. `quote`, `patch`, `set`
-and the rest are kinds — handlers and bodies — not the object. The
+and the rest are kinds (handlers and bodies) rather than the object. The
 object is always a deed (`deed-quote-rfc2094-nll`).
 
 `DEEDAR_URL` is the contract. There is no daemon. Clients speak
@@ -31,7 +31,7 @@ deedar.create --> deed + evidence
 ```
 
 Any client that can open a `file://` URL and speak those verbs can
-use it: a command line, a harness after a run, a review bot, a
+use it: a command line, a runner after a run, a review bot, a
 mailer, a CI job.
 
 ## Uses
@@ -42,7 +42,7 @@ mailer, a CI job.
   opens `deed-quote-rfc2094-nll`.
 - Name a photo select (`set`) or a mix (`clip`); the next sitting
   opens the membership or the in/out points.
-- Keep a mail draft’s Message-ID so the next sitting can send on
+- Keep a mail draft's Message-ID so the next sitting can send on
   that thread.
 - Hand a CI job a deed id for the artifact it must test or publish.
 
@@ -85,7 +85,7 @@ Each kind is a handler. The body is what the next unit needs.
 | `set` | Title and ordered member addresses. |
 | `quote` | A range in a frozen edition, plus the source URLs (Nelson transclusion). |
 | `patch` | Tree, diffs, and the functionaries who signed the step. |
-| `mailDraft` | Message-ID, In-Reply-To, subject, and the draft’s write-once path (RFC 5322). |
+| `mailDraft` | Message-ID, In-Reply-To, subject, and the draft's write-once path (RFC 5322). |
 | `clip` | Source addresses, in/out points, duration, and the rendered path. Face is `waveform`. |
 | `page` | URL and snapshot address. |
 | `form` | Blank identity, field values, and the signed path. |
@@ -119,7 +119,7 @@ Each kind is a handler. The body is what the next unit needs.
   if a body path is not a readable file.
 - **Host attestation** is a separate claim from integrity, and a separate
   construction. The keyed hash says the bytes are the bytes the host saw. It
-  cannot say who was entitled to make them, because its verifier holds the key
+  cannot say who was entitled to make them, because its verifier keeps the key
   it checks with and can therefore mint what it checks, and that key sits beside
   the store where the agent being vouched for can read it. So an attestation is
   an Ed25519 signature over the same canonical bytes, written by

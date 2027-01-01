@@ -92,7 +92,7 @@ Accessions
 
 ``deed-<kind>-<slug>`` names a deed. ``sha256:<hex>`` names the canonical deed
 or one of its product paths. Both resolve with ``get``. A tracker or a pack
-cites either and nothing else.
+cites either form.
 
 The store
 =========
@@ -186,7 +186,7 @@ No release wrote the old one, and
 exporting the bag again writes the current one.
 
 Import stores ``<id>.supersedes`` as the same two lines. A file that
-already holds just the accession is completed with the digest.
+already contains only the accession is completed with the digest.
 
 The log
 =======
@@ -200,14 +200,14 @@ from an earlier head; ``audit`` the log against the shelves.
 Environment
 ===========
 
-=========================== ========================================================================================================================================================================================================================================================================================================================
+=========================== ================================================================================================================================================================================================================================================================================================================
 Variable                    Meaning
-=========================== ========================================================================================================================================================================================================================================================================================================================
+=========================== ================================================================================================================================================================================================================================================================================================================
 ``DEEDAR_URL``              the store, as ``file://PATH``. ``--url`` overrides it for one command
-``DEEDAR_HOST_SIGNING_KEY`` a 32-byte Ed25519 seed, or a path to one; signs heads, sidecars and manifests. The forms are listed under the table. Unset, ``$XDG_CONFIG_HOME/deedar/host.key`` is used when it exists, or ``~/.config/deedar/host.key`` when ``XDG_CONFIG_HOME`` is unset. ``off`` signs nothing. A path that is not a file is refused
+``DEEDAR_HOST_SIGNING_KEY`` a 32-byte Ed25519 seed, or a path to one; signs heads, sidecars and manifests. The forms are listed under the table. Unset, ``$XDG_CONFIG_HOME/deedar/host.key`` is used when it exists, or ``~/.config/deedar/host.key`` when ``XDG_CONFIG_HOME`` is unset. ``off`` signs nothing. Any non-file path is refused
 ``DEEDAR_HOST_KEY``         a 32-byte keyed-hash key for the host sidecar. Unset, the file is ``{store}/../host.key``
 ``DEEDAR_TSA``              URL of an RFC 3161 timestamp authority. ``timestamp`` writes a ``.tsr`` when the authority answers, and a ``.tsq`` when the variable is unset or the authority times out
-=========================== ========================================================================================================================================================================================================================================================================================================================
+=========================== ================================================================================================================================================================================================================================================================================================================
 
 The signing key variable
 ------------------------
@@ -224,10 +224,10 @@ a path to a file                             the 32 bytes in that file
 exactly 32 bytes, with no ``/`` and no ``\`` that seed
 ============================================ ============================================================
 
-Anything else is a path, and a path that is not a file is refused.
-A seed that has ``/`` or ``\`` in it therefore has to be written with ``seed:`` or ``hex:``, because bare it cannot be told from a path that is missing.
-The refusal for a bare 32-byte value that has one says so and names both forms.
-A value that is not 32 bytes is never a bare seed.
+Anything else is parsed as a path, and any non-file path is refused.
+Write a seed containing ``/`` or ``\`` with ``seed:`` or ``hex:`` so it stays distinct from a missing path.
+The refusal for a bare 32-byte value containing either character names both forms.
+Only a 32-byte value qualifies as a bare seed.
 ``hex:`` suits a shell, which cannot pass a NUL byte in a variable:
 
 .. code:: bash

@@ -11,8 +11,8 @@ on the :doc:`concepts <concepts>` page.
 ===================
 
 A store is a directory. The first ``create`` or ``import`` makes it, and a
-read does not. Until then, ``list`` prints one line on standard error that
-there is no store yet and how to make one, and nothing else.
+read does not. Until then, ``list`` prints one line on standard error saying
+there is no store yet and how to make one.
 
 .. code:: console
 
@@ -64,7 +64,7 @@ this deed until something supersedes it.
 4. Supersede it
 ===============
 
-A deed is never edited. A better take is a new deed that names the old one.
+A deed is never edited. A better take is a new deed referencing the old one.
 
 .. code:: console
 

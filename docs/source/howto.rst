@@ -12,7 +12,7 @@ Cite deeds from a list
 
 ``evidence``, ``current`` and ``export`` take one accession, several, or ``-`` to
 read them from standard input. A tracker or a pack hands its citations over
-on a pipe, and the ``printf`` below stands in for that tracker. ``current``
+on a pipe, and the following ``printf`` acts as that tracker. ``current``
 exits non-zero when any citation is stale or missing, and ``evidence`` exits
 non-zero when any deed does not check, so a shell hook can stop on them.
 
@@ -52,7 +52,7 @@ non-zero when any deed does not check, so a shell hook can stop on them.
 Sign what you hand over
 =======================
 
-The seed below is 32 zero bytes, so the signature on this page is the one
+The following seed is 32 zero bytes, so the signature on this page is the one
 those bytes produce. A key you will keep is 32 bytes from ``/dev/urandom``.
 
 .. code:: console
@@ -168,7 +168,7 @@ Take a handover into a store
    the head is unsigned, so every proof above is against a head this bag asserted about itself
    imported 0 deeds, appended 0 log entries
 
-``import`` runs the same check as ``check``, then holds every deed in the bag
+``import`` runs the same check as ``check``, then stores every deed in the bag
 here: the record, its product bytes, its ``supersedes`` and ``successor``
 links, and a log entry with the digest and time from its receipt. The
 evidence is issued again under this store's ``writer.key``, over the same
@@ -183,12 +183,12 @@ that neither the bag nor the store has. Importing the same bag again
 writes nothing.
 
 The bag's head has to be signed by a key this store's ``layout`` lists.
-``--allow-unsigned-head`` waives a missing signature and a signature by a
-key the layout does not list: deleting ``head`` makes those the same case.
-A store that says ``attestation = required`` still imports under that flag, and warns.
-``check`` reports a signer the layout does not list, warns, and exits ``EXIT_UNTRUSTED_SIGNER``.
-It does not fail the deeds.
-A signature that does not cover the bytes is still status 1.
+``--allow-unsigned-head`` waives a missing signature and a signature by an
+unlisted key: deleting ``head`` makes those the same case.
+A store with ``attestation = required`` still imports under that flag and warns.
+``check`` reports an unlisted signer, warns, and exits ``EXIT_UNTRUSTED_SIGNER``
+while leaving the deeds verified.
+An invalid signature over the bytes still exits 1.
 
 Audit a store
 =============
@@ -331,17 +331,17 @@ was. ``writes`` also writes a directory the caller names.
 
 - ``deedar_check`` reads. Check deeds somebody else handed over: that each one's bytes match the digest its log entry recorded, and that its path reaches the head the bag names.
 - ``deedar_current`` reads. The deed that supersedes this one, or this one when nothing does. A fork or a cycle is every current deed in accession order, with a note of which, and the call succeeds.
-- ``deedar_evidence`` reads. Whether the store still holds evidence for a deed, and what it says: who produced it and when.
+- ``deedar_evidence`` reads. Whether the store still keeps evidence for a deed, and what it says: who produced it and when.
 - ``deedar_export`` writes. Write deeds into a directory with the proof they were logged here first, which is what a handover carries.
 - ``deedar_get`` reads. One deed by accession, or by a ``sha256:`` of the deed or of one of its product paths.
 - ``deedar_list`` reads. Deeds the store serves, in accession order. kind and agent match exactly; text is a case-insensitive substring of the name or of a body's excerpt, title, subject, step text or url. Omit every argument for the whole shelf.
 - ``deedar_log_audit`` reads. Whether the store answers for what it logged, and logged what it serves.
-- ``deedar_log_bridge`` reads. The record joining a head a reader already holds to this log's own, so they can tell a log that grew from one that was rewritten.
+- ``deedar_log_bridge`` reads. The record joining a head a reader already keeps to this log's own, so they can tell a log that grew from one that was rewritten.
 - ``deedar_log_head`` reads. The append-only log's head: how many deeds it covers and the Merkle root over them.
 - ``deedar_trail`` reads. The deed and every input it was made from: its sources that are deeds, and theirs, walked back to the leaves.
 
 ``deedar_list`` and ``deedar_trail`` answer with one object, and its ``deeds``
-field holds the rows. MCP structured content is an object, so a client on
+field carries the rows. MCP structured content is an object, so a client on
 any protocol version gets the rows and the schema that describes them.
 
 Two prompts, ``check_a_handover`` and ``stand_behind_a_deed``, sequence a
