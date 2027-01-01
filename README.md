@@ -70,7 +70,7 @@ the head is unsigned, so every proof above is against a head this bag asserted a
 ```
 <!-- [[[end]]] -->
 
-## What holds
+## Guarantees
 
 - A deed stays as written. A better take is a new deed that `--supersedes`
   the old one. `current` prints the tip; over several ids it says which
